@@ -1,0 +1,41 @@
+// Convert a folder of .testdata files into cases.csv rows (one row per <Spin>; Key/loginName/moduleID dropped).
+//   node autotest/import_testdata.mjs "<folder with .testdata>" > autotest/cases_v96.csv
+// "expected" is pre-filled only where the testdata itself says it (comment / Random / file name) – review it.
+import fs from 'node:fs';
+import path from 'node:path';
+import { testDataToRows } from './lib/cheats.mjs';
+
+const dir = process.argv[2];
+const q = (s) => (/[",\n]/.test(String(s)) ? `"${String(s).replace(/"/g, '""')}"` : String(s));
+const lines = ['case_id,stage,comment,batch,index,token,random,expected,note'];
+
+function guess(file, row, isLastBaseRoundWithFs) {
+  const e = [];
+  const c = row.comment;
+  if (/no\s*win/i.test(c)) e.push('NO_WIN');
+  const m = c.match(/win\s*:\s*([\d.]+)/i); if (m) e.push(`WIN_X=${m[1]}`);
+  if (/less than stake/i.test(c)) e.push('WIN_X_LT=1');
+  if (/equal stake/i.test(c)) e.push('WIN_X=1');
+  if (/above stake/i.test(c)) e.push('WIN_X_GT=1');
+  if (/^symbol \d+ size \d/i.test(c) || /betline/i.test(c)) e.push('LINE_WIN');
+  if (/collect/i.test(file) && /collect sym/i.test(c)) e.push('COLLECT_WIN');
+  for (const t of ['bronze', 'silver', 'gold']) if (row.random.includes(`${t}Upgrade=1`)) e.push(`UPGRADE_${t.toUpperCase()}`);
+  const fs = row.random.match(/fsDraw=(\w+)/)?.[1];
+  if (fs) e.push(fs === 'none' ? 'FS_NO_TRIGGER' : `FS_TRIGGER_${fs.toUpperCase()}`);
+  if (isLastBaseRoundWithFs) {
+    const tiers = file.match(/(Mini|Mega|Grand)(?=.*Jackpot)/gi) ?? [];
+    tiers.forEach((t) => e.push(`JACKPOT_${t.toUpperCase()}`));
+  }
+  return [...new Set(e)].join(';');
+}
+
+for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.testdata')).sort()) {
+  const id = f.replace(/\.testdata$/, '');
+  const rows = testDataToRows(fs.readFileSync(path.join(dir, f), 'utf8'));
+  rows.forEach((r, i) => {
+    const hasFs = r.stage === 'BaseGame' && rows[i + 1]?.stage === 'FreeSpin';
+    const exp = r.stage === 'BaseGame' ? guess(id, r, hasFs) : '';
+    lines.push([id, r.stage, r.comment, r.batch, r.index, r.token, r.random, exp, exp ? 'auto-filled, review' : ''].map(q).join(','));
+  });
+}
+process.stdout.write('\uFEFF' + lines.join('\r\n') + '\r\n'); // BOM + CRLF so Excel opens it cleanly

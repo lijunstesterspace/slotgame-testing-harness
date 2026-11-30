@@ -73,13 +73,44 @@ if (rounds.length && !args.includes('--no-align')) {
 if (rounds.length && rounds.length !== txns.length) console.log(`NOTE: ${txns.length} transactions vs ${rounds.length} csv rounds – mapping the first ${Math.min(txns.length, rounds.length)}`);
 
 let online;
-if (opt('--online')) {
+// The online browser is shared by every transaction. If it closes (crash on a huge screenshot, window closed by hand, …)
+// every later transaction used to fail with "Target page, context or browser has been closed" – openOnline() relaunches it.
+async function openOnline() {
   const { chromium } = await import('playwright');
   const ctx = await chromium.launchPersistentContext(DD.profile, { headless: false, bypassCSP: true });
-  online = { ctx, page: ctx.pages()[0] ?? (await ctx.newPage()), sid: opt('--online') };
+  const o = { ctx, page: ctx.pages()[0] ?? (await ctx.newPage()), sid: opt('--online'), closed: false };
+  ctx.on('close', () => { o.closed = true; });
   // PlayCheck login: the same deeplink the PlayCheck CLI docs use (username/password taken from config.gameUrl)
-  { const gu = new URL(cfg.gameUrl); await online.page.goto(`${cfg.playcheckHost}/PlayCheckV3/Default.asp?serverid=${gu.searchParams.get('productId') ?? 5007}&username=${encodeURIComponent(gu.searchParams.get('username'))}&password=${encodeURIComponent(gu.searchParams.get('password'))}&ul=en`); await online.page.waitForLoadState('networkidle').catch(() => {}); }
+  { const gu = new URL(cfg.gameUrl); await o.page.goto(`${cfg.playcheckHost}/PlayCheckV3/Default.asp?serverid=${gu.searchParams.get('productId') ?? 5007}&username=${encodeURIComponent(gu.searchParams.get('username'))}&password=${encodeURIComponent(gu.searchParams.get('password'))}&ul=en`); await o.page.waitForLoadState('networkidle').catch(() => {}); }
+  return o;
 }
+async function ensureOnline() {
+  if (online && !online.closed && !online.page.isClosed()) return;
+  if (online) { console.log('  online browser was closed – relaunching'); await online.ctx.close().catch(() => {}); }
+  online = await openOnline();
+}
+const isClosedError = (e) => /has been closed|Target crashed|browser has disconnected/i.test(e?.message ?? '');
+// Screenshots are evidence only: a failed screenshot is a warning, never an ERROR for the transaction.
+// Very tall pages (game104 Link&Win local render: 28 events x 2 displays) are cut into parts – one huge full-page
+// capture can take the browser down.
+const SHOT_MAX_H = cfg.screenshotMaxHeight ?? 8000;
+async function takeShot(page, base, caption, r, shots) {
+  try {
+    const h = await page.evaluate(() => Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0));
+    if (h <= SHOT_MAX_H) { await page.screenshot({ path: path.join(OUT, `${base}.png`), fullPage: true, timeout: 60000 }); shots.push({ src: `${base}.png`, caption }); return; }
+    const w = await page.evaluate(() => document.documentElement.scrollWidth);
+    const n = Math.ceil(h / SHOT_MAX_H);
+    for (let k = 0; k < n; k++) {
+      const f = k === 0 ? `${base}.png` : `${base}_part${k + 1}.png`;
+      await page.screenshot({ path: path.join(OUT, f), fullPage: true, timeout: 60000, clip: { x: 0, y: k * SHOT_MAX_H, width: w, height: Math.min(SHOT_MAX_H, h - k * SHOT_MAX_H) } });
+      shots.push({ src: f, caption: `${caption} · part ${k + 1}/${n}` });
+    }
+  } catch (e) {
+    r.checks?.push({ name: `SCREENSHOT ${base}`, ok: false, warn: true, detail: `not saved: ${e.message.split('\n')[0]}` });
+    if (isClosedError(e)) throw e;
+  }
+}
+if (opt('--online')) online = await openOnline();
 
 // game screenshots / video recorded by play.mjs, indexed by transaction number
 const playShots = new Map();
@@ -94,12 +125,14 @@ for (const d of fs.existsSync(path.join(DD.data, 'reports')) ? fs.readdirSync(pa
 const imgRel = path.relative(OUT, path.join(rel(cfg.playcheckPackage), 'images')).replace(/\\/g, '/');
 const review = [];
 const results = [];
-for (const [i, t] of txns.entries()) {
+for (let i = 0, retried = false; i < txns.length; i++) {
+  const t = txns[i];
   const { m, extra } = mapping[i] ?? {};
   const r = { id: m ? m.caseId : `txn ${t.txn}`, round: m?.n ?? '', txn: t.txn, comment: m?.round.comment, shots: [], note: extra ? 'Extra spin – this seed was already played earlier in the run (the server restarted the testdata); not counted as coverage.' : '' };
   try {
     let onlinePortugal;
     if (online) {
+      await ensureOnline();
       const res = await online.ctx.request.get(`${cfg.playcheckHost}/PlaycheckV3/GameReport/GetReportAsync?sessionId=${online.sid}&transNumber=${t.txn}&moduleId=${cfg.moduleId}&clientId=${cfg.clientId}`);
       try { onlinePortugal = JSON.parse(await res.text()).Data; } catch { onlinePortugal = undefined; r.onlineMissing = `GetReportAsync HTTP ${res.status()} (no JSON)`; }
     }
@@ -132,15 +165,12 @@ for (const [i, t] of txns.entries()) {
           else break;
           await online.page.waitForTimeout(600);
         }
-        const f = `txn${t.txn}_online_p${pg}.png`;
-        await online.page.screenshot({ path: path.join(OUT, f), fullPage: true });
-        shots.push({ src: f, caption: `online PlayCheck · event page ${pg}` });
+        await takeShot(online.page, `txn${t.txn}_online_p${pg}`, `online PlayCheck · event page ${pg}`, r, shots);
       }
       await online.page.goto(new URL('file:///' + path.join(OUT, r.localFile).replace(/\\/g, '/')).href); await online.page.waitForLoadState('load');
       await online.page.waitForTimeout(300);
       localF = await online.page.evaluate(extractPlayCheckFeatures);
-      await online.page.screenshot({ path: path.join(OUT, `txn${t.txn}_local.png`), fullPage: true });
-      shots.push({ src: `txn${t.txn}_local.png`, caption: 'local PlayCheck render (all events)' });
+      await takeShot(online.page, `txn${t.txn}_local`, 'local PlayCheck render (all events)', r, shots);
       if (r.onlineMissing) r.checks.push({ name: 'ONLINE PlayCheck / Portugal plugin available', ok: false, detail: `${r.onlineMissing} – the PlayCheck package for module ${cfg.moduleId} is not installed on GTP${cfg.gtp}. Local render and Portugal checks against Veyron still ran.` });
       else r.checks.push(...checkPlayCheck(localF, onlineF));
     }
@@ -148,7 +178,13 @@ for (const [i, t] of txns.entries()) {
     r.compareFile = writeComparePage({ OUT, file: `txn${t.txn}_compare.html`, r, v: res.v, local: res.local, onlinePortugal, onlineF, localF, imgRel, shots, gameEvents: (playShots.get(t.txn) ?? {}).events ?? [],
       links: [ // online PlayCheck / GetReportAsync need a PlayCheck login and Veyron JSON is raw data – not linked for testers
         { text: 'local PlayCheck render', href: r.localFile }, { text: 'game video at this round', href: shots.video ?? (playShots.get(t.txn) ?? {}).video }] });
-  } catch (e) { r.error = e.message; }
+  } catch (e) {
+    // browser closed in the middle of this transaction: relaunch and run this transaction once more
+    if (online && isClosedError(e) && !retried) { console.log(`${t.txn}: ${e.message.split('\n')[0]} – relaunching the browser and retrying`); online.closed = true; retried = true; i--; continue; }
+    if (online && isClosedError(e)) online.closed = true;
+    r.error = e.message.split('\n')[0];
+  }
+  retried = false;
   results.push(r);
   review.push(r);
   const bad = (r.checks ?? []).filter((c) => !c.ok && !c.warn);
@@ -162,7 +198,7 @@ const q = (x) => `"${String(x ?? '').replace(/"/g, '""')}"`;
 fs.writeFileSync(path.join(OUT, 'review.csv'), '\uFEFFtxn,case,round,comment,expected,auto_result,must_review,compare_page,reviewer_verdict (OK/NOK),reviewer,note\n'
   + review.map((r) => [r.txn, r.id, r.round, r.comment, r.expectedUsed, st(r), st(r) !== 'PASS' || /FS_|JACKPOT|UPGRADE|COLLECT/.test(r.expectedUsed ?? '') ? 'yes' : 'sample', r.compareFile, '', '', ''].map(q).join(',')).join('\n') + '\n');
 console.log('Review sheet:', path.join(OUT, 'review.csv'));
-if (online) await online.ctx.close();
+if (online) await online.ctx.close().catch(() => {});
 { // totals over every report row (the tool shows these): not-played rounds count as FAIL
   const bad = (r) => r.error || (r.checks ?? []).some((c) => !c.ok && !c.warn);
   console.log('RESULT ' + JSON.stringify({ pass: results.filter((r) => !bad(r)).length, fail: results.filter(bad).length, notPlayed: missing.length, extra: mapping.filter((x) => x.extra).length }));

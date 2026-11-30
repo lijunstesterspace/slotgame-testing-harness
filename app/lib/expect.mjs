@@ -12,8 +12,19 @@ export function view(selected, meta = {}) {
     const a = e.game_state.X.Anvil;
     const groups = arr(a.Stages.Group);
     const g = groups[a.Stages.active] ?? groups[0];
-    const spin = arr(g.Spin)[0] ?? {};
-    return { action: e.game_action, anvil: a, group: g, groups, spin, symbols: arr(spin.symbols).map(Number), pays: arr(spin.Pay), wager: e.wager, payout: e.payout };
+    // game104 Feature (Link&Win): no Spin – the grid is FeatureBonusStateData.Area[] (5x3 each)
+    const areas = arr(g.Bonus?.FeatureBonusStateData?.Area);
+    if (!arr(g.Spin).length && areas.length) return featureEvent(e, a, g, groups, areas);
+    // game100: the active group's Spin (base or free spin). game104: a base event with merged wheel spins has
+    // active = Wheel (no Spin) – the grid is the base game's Spin, and the wheel pays a win without positions
+    const spinGroup = arr(g.Spin).length ? g : groups[0];
+    const spin = arr(spinGroup.Spin)[0] ?? {};
+    const pays = arr(spin.Pay);
+    if (spinGroup !== g || a.WheelSpins) {
+      const wheelWin = Number(a.Financial?.win ?? 0) - arr(spinGroup.Spin).flatMap((s) => arr(s.Pay)).reduce((t, p) => t + Number(p.win ?? 0), 0);
+      if (wheelWin > 0) pays.push({ win: wheelWin, indexes: [], reason: `wheel ${g.Bonus?.WheelBonusStateData?.segment ?? ''}`.trim() });
+    }
+    return { action: e.game_action, anvil: a, group: g, groups, spin, symbols: arr(spin.symbols).map(Number), pays, wager: e.wager, payout: e.payout };
   });
   const base = evs[0];
   const bgd = base?.groups[0]?.Logic?.BaseGameData ?? {};
@@ -21,6 +32,19 @@ export function view(selected, meta = {}) {
   const payout = meta.PayOut ?? evs.reduce((s, e) => s + (Number(e.payout) || 0), 0);
   const level = (LEVELS.find(([, min]) => Number(bgd.spinCount) > min) ?? [0])[0];
   return { evs, base, bgd, wager: Number(wager), payout: Number(payout), level, freeSpins: evs.filter((e) => e.action === 'freespin') };
+}
+
+// game104 Feature event: every Area is one 5x3 display (displays concatenated in order). Win positions as in the
+// package's portugal_processor: the collapsed cells, or – on the final collect (no Area has collapsed cells) – every
+// non-empty (non-99) cell; the event win belongs to the first display that has win positions.
+function featureEvent(e, a, g, groups, areas) {
+  const AREA = 15, EMPTY = 99;
+  const isCollect = areas.every((x) => !arr(x.collapsed).length);
+  const win = Number(a.Financial?.win ?? 0);
+  const idx = areas.map((x) => (isCollect ? arr(x.symbols).map(Number).flatMap((s, i) => (s === EMPTY ? [] : [i])) : arr(x.collapsed).map(Number)));
+  const winArea = win > 0 ? idx.findIndex((x) => x.length > 0) : -1;
+  const pays = winArea >= 0 ? [{ win, indexes: idx[winArea].map((i) => i + winArea * AREA), reason: isCollect ? 'feature collect' : 'feature collapse' }] : [];
+  return { action: e.game_action, anvil: a, group: g, groups, spin: {}, feature: true, displays: areas.length, symbols: areas.flatMap((x) => arr(x.symbols).map(Number)), pays, wager: e.wager, payout: e.payout };
 }
 
 const RULES = {
@@ -101,7 +125,9 @@ export function checkPortugal(v, local, online) {
     const e = v.evs[i];
     pe.errors.forEach((er) => out.push({ name: `PORTUGAL ev${i} format`, ok: false, detail: er }));
     if (!e) return;
-    out.push({ name: `PORTUGAL ev${i} grid == Veyron symbols`, ok: pe.symbols.join() === e.symbols.join(), detail: `${pe.letters.map((r) => r.join('')).join('/')} vs ${e.symbols.map((x) => ID2L[x] ?? x).join('')}`, warn: e.symbols.includes(30) });
+    // no server grid = the tool could not read this event shape (a game adapter is missing) – not a Portugal defect
+    if (!e.symbols.length) { out.push({ name: `PORTUGAL ev${i} grid == Veyron symbols`, ok: false, detail: `server grid not extracted for this event (active group "${e.group?.name ?? '?'}") – tool cannot read this event type` }); }
+    else out.push({ name: `PORTUGAL ev${i} grid == Veyron symbols`, ok: pe.symbols.join() === e.symbols.join(), detail: `${pe.letters.map((r) => r.join('')).join('/')} vs ${e.symbols.map((x) => ID2L[x] ?? x).join('')}`, warn: !e.feature && e.symbols.includes(30) });
     out.push({ name: `PORTUGAL ev${i} MV == wager`, ok: pe.mv === v.wager, detail: `${pe.mv} vs ${v.wager}` });
     const pw = pe.wins.map((w) => [...w.indexes].sort((a, b) => a - b).join('-')).sort().join(' ');
     const vw = e.pays.filter((p) => Number(p.win) > 0).map((p) => arr(p.indexes).map(Number).sort((a, b) => a - b).join('-')).sort().join(' ');
@@ -118,6 +144,10 @@ export function checkPlayCheck(localF, onlineF) {
   // nothing extracted on either side is "cannot compare", never a pass (v1.5 passed empty == empty)
   if (!localF.grids.length && !onlineF.grids.length) out.push({ name: 'PLAYCHECK reel grids extracted', ok: false, detail: 'no reel table found on the online page nor in the local render – cannot compare' });
   out.push({ name: 'PLAYCHECK reel grids online == local', ok: JSON.stringify(localF.grids) === JSON.stringify(onlineF.grids), detail: `local ${JSON.stringify(localF.grids)}\nonline ${JSON.stringify(onlineF.grids)}` });
+  if (localF.headers || onlineF.headers) {
+    const lh = JSON.stringify(localF.headers ?? []), oh = JSON.stringify(onlineF.headers ?? []);
+    out.push({ name: 'PLAYCHECK table headers online == local', ok: lh === oh, warn: true, detail: lh === oh ? '' : `${lh.toLowerCase() === oh.toLowerCase() ? 'only upper/lower case differs (label text from the language/host)' : 'header labels differ'}\nlocal ${lh}\nonline ${oh}` });
+  }
   const missing = localF.amounts.filter((a) => !onlineF.amounts.includes(a));
   out.push({ name: 'PLAYCHECK amounts (local ⊆ online)', ok: missing.length === 0, detail: missing.length ? `missing online: ${missing.join(', ')}` : `${localF.amounts.length} amounts` });
   out.push({ name: 'PLAYCHECK images online == local', ok: onlineF.images.join() === localF.images.join(), detail: `local ${localF.images.length}, online ${onlineF.images.length}`, warn: true });
@@ -127,15 +157,28 @@ export function checkPlayCheck(localF, onlineF) {
 // runs in the browser (page.evaluate) or on a DOM
 export function extractPlayCheckFeatures() {
   const symRe = /\/(sym_?[\d_]+)\.png/;
-  const cell = (td) => ('/' + (td.querySelector('img')?.getAttribute('src') ?? '')).match(symRe)?.[1] ?? (td.innerText.trim() || '-');
+  // cell text from textContent, not innerText: innerText applies CSS – the package's own style uppercases <thead>
+  // (".symbol-table thead tr { text-transform: uppercase }"), the online page does not, so the same "Reel 1" read as
+  // "REEL 1" locally and "Reel 1" online and the grids differed although the HTML text is identical
+  const txt = (c) => String(c.textContent ?? '').trim().replace(/\s+/g, ' ');
+  const cell = (td) => ('/' + (td.querySelector('img')?.getAttribute('src') ?? '')).match(symRe)?.[1] ?? (txt(td) || '-');
   // game100: reel tables have a "REEL 1" header row; other games: any table with symbol images (all rows)
   let tables = [...document.querySelectorAll('table')].filter((t) => /REEL\s*1/i.test(t.innerText));
   const headed = tables.length > 0;
   if (!headed) tables = [...document.querySelectorAll('table')].filter((t) => [...t.querySelectorAll('img')].some((i) => symRe.test('/' + (i.getAttribute('src') ?? ''))));
-  const grids = tables.map((t) => [...t.querySelectorAll('tr')].slice(headed ? 1 : 0).flatMap((tr) => [...tr.querySelectorAll('td')].map(cell)));
+  // header rows (game100 "REEL 1…", game104 "G R A N D" + "REEL 1…") are labels, not reel cells: every leading row
+  // without a symbol image whose cells all carry text (no amount). They are compared separately (warning only),
+  // because the label text comes from the language/host and says nothing about the outcome.
+  const isHeaderRow = (tr) => !tr.querySelector('img') && tr.cells.length > 0 && [...tr.cells].every((c) => txt(c) && !/\d\.\d{2}/.test(txt(c)));
+  const split = (t) => { const rows = [...t.querySelectorAll('tr')]; let k = 0; while (k < rows.length && isHeaderRow(rows[k])) k++; if (!k && headed) k = 1; return [rows.slice(0, k), rows.slice(k)]; };
+  const grids = tables.map((t) => split(t)[1].flatMap((tr) => [...tr.querySelectorAll('td')].map(cell)));
+  const headers = tables.map((t) => split(t)[0].flatMap((tr) => [...tr.cells].map(txt)));
+  // layouts: the same tables row by row (header rows included), for the compare page only – grids above stay the verdict input
+  const cellInfo = (td) => ({ sym: ('/' + (td.querySelector('img')?.getAttribute('src') ?? '')).match(symRe)?.[1] ?? '', text: txt(td), span: td.colSpan || 1 });
+  const layouts = tables.map((t) => [...t.rows].map((tr) => [...tr.cells].map(cellInfo)).filter((row) => row.length));
   // textContent, not innerText: online PlayCheck pages the events (1 2 3 … 16) and innerText only sees the visible one
   const body = document.body.cloneNode(true); body.querySelectorAll('script,style,noscript').forEach((e) => e.remove());
   const amounts = [...body.textContent.matchAll(/(\d[\d,]*\.\d{2})/g)].map((m) => m[1].replace(/,/g, ''));
   const images = [...document.querySelectorAll('img')].map((i) => (i.getAttribute('src') ?? '').split('/').pop()).filter((s) => /^(sym|spins_|jackpot_|coin)/.test(s));
-  return { grids, amounts, images };
+  return { grids, headers, layouts, amounts, images };
 }

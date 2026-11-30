@@ -1,0 +1,19 @@
+# Runtime of the PCPV engine - installed by setup-runtime.ps1, never committed
+# (docs/pcpv-integration-plan.md section 6: no node.exe, node_modules or browsers in git).
+runtime/
+node_modules/
+browsers/
+
+# Per-machine data and outputs the engine writes when run without AUTOTEST_DATA / AUTOTEST_PROFILE
+app/config.json
+app/.pw-profile/
+data/
+reports/
+fixtures/
+uploads/
+*.log
+
+# Secrets: the Axiom key file must never be committed
+keys/
+TestDataPlugin.js
+*.TestDataPlugin.js

@@ -4,6 +4,16 @@
 
 > **Synced with code at**: `4b02a9a` (2026-11-16, release 1.2.2). Every feature commit should update this document in the same PR; doc-only catch-up revisions go on the `docs/design-doc-sync` branch (see `CLAUDE.md`).
 
+> **Revision note (2026-11-30, PCPV engine imported — no app version change)**
+>
+> Groundwork for the PlayCheck & Portugal Outcome Verification scenario (`docs/pcpv-integration-plan.md`). No Plugin, scenario, pipeline, param, route or report format was added; nothing calls the engine yet (planned / not implemented: the `pcpv_*` Plugins, phase P1).
+>
+> - New directory `engines/pcpv/` (6): the verification tool's `app/` scripts and `package.json`, imported with `git subtree` from the tool's `main` at `147fc52` (v1.8.0) with their history; plus `package-lock.json` (Playwright 1.49.1), `setup-runtime.ps1` and a README. Its runtime (`runtime/node.exe`, `node_modules/`, `browsers/`) is installed by `setup-runtime.ps1` and is not committed.
+> - New `server/infra/pcpv_runtime.py`: engine paths, the install check, and the child-process environment. `PLAYWRIGHT_BROWSERS_PATH` points at `engines/pcpv/browsers` only in the engine's child env, so Node Playwright 1.49.1 (chromium-1148) and the harness's Python Playwright never share browsers and the harness's own environment is unchanged.
+> - `server/infra/process_runner.run` takes an optional `env` for the child process (default: inherit, as before).
+> - Root `.gitignore`: `!engines/pcpv/app/lib/`, because the Python `lib/` rule would hide new engine files.
+> - New test file `tests/test_pcpv_runtime.py` (9 tests).
+
 > **Revision note (2026-11-16, bug fix — app version 1.2.2)**
 >
 > Fix only; no Plugin, param, route or report format was added or removed.
@@ -329,7 +339,8 @@ slotgame-testing-harness/
 │   ├── config.py              # port, CORS, data dir (server/data/)
 │   ├── api/                   # tools_router / executions_router / records_router
 │   ├── services/execution_queue.py  # serial execution queue
-│   ├── infra/                 # storage (SQLite) / security / cancellation / process_runner / logger
+│   ├── infra/                 # storage (SQLite) / security / cancellation / process_runner / logger /
+│   │                          #   pcpv_runtime (engines/pcpv paths, install check, isolated child env)
 │   ├── game_session/          # Playwright game-session layer used by testdata_verifier_harness / _local
 │   │                          #   (launcher / session / protocol / capture / env, plus a smoke script)
 │   └── tools/                 # base.py (ToolPlugin / ToolRegistry) + impl/ (16 Plugins, plus shared helpers:
@@ -338,6 +349,9 @@ slotgame-testing-harness/
 │                              #   the local-link verifier, and .testdata parsing/judging across games
 │                              #   (real sample files in fixtures/testdata_variants/)
 ├── docs/                      # supplementary design notes and plans
+├── engines/pcpv/              # PlayCheck & Portugal verification engine (git subtree of the standalone tool's
+│                              #   app/ scripts, Node); runtime installed by setup-runtime.ps1, not committed.
+│                              #   Not called by any Plugin yet (planned: pcpv_* Plugins, see docs/pcpv-integration-plan.md)
 ├── build.py / slot_harness.spec / harness.cmd   # PyInstaller + pywebview desktop packaging
 ├── generate_testdata.py       # standalone CLI script
 └── assign_testdata_accounts.py  # CLI: rewrite each .testdata <Key loginName> to its own test account

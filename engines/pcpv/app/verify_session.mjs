@@ -10,8 +10,10 @@ import { createCore } from './lib/core.mjs';
 import { readVeyron } from './lib/local.mjs';
 import { checkPlayCheck, extractPlayCheckFeatures } from './lib/expect.mjs';
 import { writeComparePage } from './lib/compare.mjs';
+import { createOutput, EXIT } from './lib/output.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const out = createOutput('verify_session'); // --ndjson: machine-readable output (lib/output.mjs)
 const cfg = loadConfig(HERE);
 const args = process.argv.slice(2);
 const opt = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
@@ -29,10 +31,10 @@ const modCount = {};
 for (const t of txns) { try { t.module = +readVeyron(t.f).meta.ModuleId || undefined; } catch {} modCount[t.module ?? '?'] = (modCount[t.module ?? '?'] ?? 0) + 1; }
 const wrong = txns.filter((t) => t.module && t.module !== +cfg.moduleId);
 if (wrong.length) {
-  console.log(`\nMODULE MISMATCH: gameUrl/config = module ${cfg.moduleId} (${cfg.gameId}), but the exported transactions are: ${Object.entries(modCount).map(([m, n]) => `${m} x${n}`).join(', ')}`);
-  console.log('  -> these transactions were played on a different game build (e.g. the V94 link instead of V96), or the fixtures folder is from an old session.');
-  console.log('  -> fix: open config.gameUrl (that exact link), play the uploaded rounds again in a NEW session, export that session.');
-  if (wrong.length === txns.length && !args.includes('--force')) { console.log('  All transactions are from another module – stopping (use --force to verify anyway).'); process.exit(2); }
+  out.log(`\nMODULE MISMATCH: gameUrl/config = module ${cfg.moduleId} (${cfg.gameId}), but the exported transactions are: ${Object.entries(modCount).map(([m, n]) => `${m} x${n}`).join(', ')}`);
+  out.log('  -> these transactions were played on a different game build (e.g. the V94 link instead of V96), or the fixtures folder is from an old session.');
+  out.log('  -> fix: open config.gameUrl (that exact link), play the uploaded rounds again in a NEW session, export that session.');
+  if (wrong.length === txns.length && !args.includes('--force')) out.fail('All transactions are from another module – stopping (use --force to verify anyway).', { code: EXIT.INPUT, line: '  All transactions are from another module – stopping (use --force to verify anyway).' });
 }
 
 let rounds = opt('--cases') ? loadCases(rel(opt('--cases'))).flatMap((c) => c.rounds.map((r, i) => ({ caseId: c.id, n: i + 1, round: r }))) : [];
@@ -48,9 +50,9 @@ if (rounds.length && !args.includes('--no-align')) {
   let start = -1;
   for (let k = 0; k < rounds.length && start < 0; k++) if (probe.every((s, j) => !s || s === key(rounds[(k + j) % rounds.length]))) start = k;
   if (start > 0) {
-    console.log(`ALIGN: the first transaction used round ${start + 1} of the csv (${rounds[start].caseId} round ${rounds[start].n}) – the server continued from an earlier upload; mapping from there`);
+    out.log(`ALIGN: the first transaction used round ${start + 1} of the csv (${rounds[start].caseId} round ${rounds[start].n}) – the server continued from an earlier upload; mapping from there`);
     rounds = [...rounds.slice(start), ...rounds.slice(0, start)];
-  } else if (start < 0) console.log('ALIGN: could not match the first transactions to the csv – keeping csv order (CHEAT_HIT will show the mismatch)');
+  } else if (start < 0) out.log('ALIGN: could not match the first transactions to the csv – keeping csv order (CHEAT_HIT will show the mismatch)');
 }
 // Sequential mapping by seed: the next csv round is expected; a seed a few rounds ahead means rounds were skipped (missing);
 // a seed that is not ahead at all is an extra spin (e.g. the server restarted the testdata) and is checked against the round
@@ -68,9 +70,9 @@ if (rounds.length && !args.includes('--no-align')) {
   }
   missing.push(...rounds.slice(pos));
   const ex = mapping.filter((x) => x.extra).length;
-  if (ex || missing.length) console.log(`MAPPING: ${mapping.length - ex} rounds covered · ${ex} extra spin(s) · ${missing.length} round(s) not played`);
+  if (ex || missing.length) out.log(`MAPPING: ${mapping.length - ex} rounds covered · ${ex} extra spin(s) · ${missing.length} round(s) not played`);
 } else txns.forEach((t, i) => mapping.push({ m: rounds[i] }));
-if (rounds.length && rounds.length !== txns.length) console.log(`NOTE: ${txns.length} transactions vs ${rounds.length} csv rounds – mapping the first ${Math.min(txns.length, rounds.length)}`);
+if (rounds.length && rounds.length !== txns.length) out.log(`NOTE: ${txns.length} transactions vs ${rounds.length} csv rounds – mapping the first ${Math.min(txns.length, rounds.length)}`);
 
 let online;
 // The online browser is shared by every transaction. If it closes (crash on a huge screenshot, window closed by hand, …)
@@ -86,7 +88,7 @@ async function openOnline() {
 }
 async function ensureOnline() {
   if (online && !online.closed && !online.page.isClosed()) return;
-  if (online) { console.log('  online browser was closed – relaunching'); await online.ctx.close().catch(() => {}); }
+  if (online) { out.log('  online browser was closed – relaunching', 'warn'); await online.ctx.close().catch(() => {}); }
   online = await openOnline();
 }
 const isClosedError = (e) => /has been closed|Target crashed|browser has disconnected/i.test(e?.message ?? '');
@@ -180,7 +182,7 @@ for (let i = 0, retried = false; i < txns.length; i++) {
         { text: 'local PlayCheck render', href: r.localFile }, { text: 'game video at this round', href: shots.video ?? (playShots.get(t.txn) ?? {}).video }] });
   } catch (e) {
     // browser closed in the middle of this transaction: relaunch and run this transaction once more
-    if (online && isClosedError(e) && !retried) { console.log(`${t.txn}: ${e.message.split('\n')[0]} – relaunching the browser and retrying`); online.closed = true; retried = true; i--; continue; }
+    if (online && isClosedError(e) && !retried) { out.log(`${t.txn}: ${e.message.split('\n')[0]} – relaunching the browser and retrying`, 'warn'); online.closed = true; retried = true; i--; continue; }
     if (online && isClosedError(e)) online.closed = true;
     r.error = e.message.split('\n')[0];
   }
@@ -188,19 +190,21 @@ for (let i = 0, retried = false; i < txns.length; i++) {
   results.push(r);
   review.push(r);
   const bad = (r.checks ?? []).filter((c) => !c.ok && !c.warn);
-  console.log(`${t.txn} ${r.id} r${r.round}: ${r.error ? 'ERROR ' + r.error : bad.length ? 'FAIL ' + bad.map((c) => c.name).join('; ') : 'PASS'}`);
+  out.round({ txn: t.txn, caseId: m ? m.caseId : null, round: m?.n ?? null, status: r.error ? 'ERROR' : bad.length ? 'FAIL' : 'PASS', failed: bad.map((c) => c.name), warnings: (r.checks ?? []).filter((c) => !c.ok && c.warn).map((c) => c.name), error: r.error ?? null, extra: !!extra, facts: r.facts ?? null, compare: r.compareFile ? path.join(OUT, r.compareFile) : null },
+    `${t.txn} ${r.id} r${r.round}: ${r.error ? 'ERROR ' + r.error : bad.length ? 'FAIL ' + bad.map((c) => c.name).join('; ') : 'PASS'}`);
 }
-for (const mm of missing) { results.push({ id: mm.caseId, round: mm.n, comment: mm.round.comment, expectedUsed: mm.round.expected, error: 'Not played – no transaction used this round’s seed.' }); console.log(`- ${mm.caseId} r${mm.n}: NOT PLAYED`); }
+for (const mm of missing) { results.push({ id: mm.caseId, round: mm.n, comment: mm.round.comment, expectedUsed: mm.round.expected, error: 'Not played – no transaction used this round’s seed.' }); out.round({ txn: null, caseId: mm.caseId, round: mm.n, status: 'NOT_PLAYED', failed: [], warnings: [], error: 'Not played', extra: false, facts: null, compare: null }, `- ${mm.caseId} r${mm.n}: NOT PLAYED`); }
 writeReport(results);
 // review sheet for the tester: one row per transaction, verdict filled by hand
 const st = (r) => (r.error ? 'ERROR' : (r.checks ?? []).some((c) => !c.ok && !c.warn) ? 'FAIL' : 'PASS');
 const q = (x) => `"${String(x ?? '').replace(/"/g, '""')}"`;
 fs.writeFileSync(path.join(OUT, 'review.csv'), '\uFEFFtxn,case,round,comment,expected,auto_result,must_review,compare_page,reviewer_verdict (OK/NOK),reviewer,note\n'
   + review.map((r) => [r.txn, r.id, r.round, r.comment, r.expectedUsed, st(r), st(r) !== 'PASS' || /FS_|JACKPOT|UPGRADE|COLLECT/.test(r.expectedUsed ?? '') ? 'yes' : 'sample', r.compareFile, '', '', ''].map(q).join(',')).join('\n') + '\n');
-console.log('Review sheet:', path.join(OUT, 'review.csv'));
+out.report('review-csv', path.join(OUT, 'review.csv'), `Review sheet: ${path.join(OUT, 'review.csv')}`);
 if (online) await online.ctx.close().catch(() => {});
 { // totals over every report row (the tool shows these): not-played rounds count as FAIL
   const bad = (r) => r.error || (r.checks ?? []).some((c) => !c.ok && !c.warn);
-  console.log('RESULT ' + JSON.stringify({ pass: results.filter((r) => !bad(r)).length, fail: results.filter(bad).length, notPlayed: missing.length, extra: mapping.filter((x) => x.extra).length }));
+  const totals = { pass: results.filter((r) => !bad(r)).length, fail: results.filter(bad).length, notPlayed: missing.length, extra: mapping.filter((x) => x.extra).length };
+  out.result({ ...totals, transactions: txns.length, out: OUT, report: path.join(OUT, 'index.html'), review: path.join(OUT, 'review.csv') }, 'RESULT ' + JSON.stringify(totals));
 }
-console.log('Report:', path.join(OUT, 'index.html'));
+out.report('session', path.join(OUT, 'index.html'), `Report: ${path.join(OUT, 'index.html')}`);

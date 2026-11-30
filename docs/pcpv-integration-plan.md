@@ -1,6 +1,6 @@
 # PlayCheck & Portugal Outcome Verification — Integration Plan
 
-> Status: **P0 in progress** (2026-11-30). Done on branch `feat/pcpv-engine`: tool v1.7 + v1.8 are on the tool's `main` (`147fc52`, tags `v1.7.0` / `v1.8.0`); `engines/pcpv/` imported with `git subtree` (history kept, `app/` + `package.json`), lockfile, `setup-runtime.ps1`, `server/infra/pcpv_runtime.py` (isolated `PLAYWRIGHT_BROWSERS_PATH`). `preview.mjs` run from `engines/pcpv` gives output identical to the tool; the imported scripts have no non-English text. Still open in P0: headless / cwd-independent check of every script, the 248-transaction regression.
+> Status: **P0 in progress** (2026-11-30). Done on branch `feat/pcpv-engine`: tool v1.7 + v1.8 are on the tool's `main` (`147fc52`, tags `v1.7.0` / `v1.8.0`); `engines/pcpv/` imported with `git subtree` (history kept, `app/` + `package.json`), lockfile, `setup-runtime.ps1`, `server/infra/pcpv_runtime.py` (isolated `PLAYWRIGHT_BROWSERS_PATH`). `preview.mjs` run from `engines/pcpv` gives output identical to the tool; the imported scripts have no non-English text; every script has `--ndjson` output (text output unchanged). Still open in P0: headless / cwd-independent check of every script, the 248-transaction regression.
 > Source tool: `playcheck-portugal-verification-tool-web` (branch `auto-download-playcheck`, commit `b7ef49d`, v1.7; last tag `v1.6.0` = `d5ad68f`).
 > Harness baseline: `main` at `d814b18` (app 1.2.2).
 > When a phase lands, update `Slot Game Testing Harness Design Doc.md` in the same PR (see `CLAUDE.md`) and mark the phase done here.
@@ -24,7 +24,7 @@ Node app. `tool/server.mjs` (local web server, port 5180) + `tool/public/index.h
 | `app/preview.mjs` | local preview / package check (like `playreview preview`) | `--pkg --out --sources` |
 | `app/lib/host/*` | v1.6 "platform stand-in": loads any JS PlayReview package, runs its `*.event.js` templates and `portugal_processor.js`, reads the Portugal alphabet from the package source | |
 
-Runtime contract between server and scripts: env `AUTOTEST_CONFIG` (per-run `config.json`), `AUTOTEST_DATA` (run dir), `AUTOTEST_PROFILE` (Playwright profile, PlayCheck login kept), `GT_PROFILE` (gametechnology.io profile), `PLAYWRIGHT_BROWSERS_PATH`; scripts print progress lines (`PACKAGE {json}`, `Report: <path>`, ...) that the server parses.
+Runtime contract between server and scripts: env `AUTOTEST_CONFIG` (per-run `config.json`), `AUTOTEST_DATA` (run dir), `AUTOTEST_PROFILE` (Playwright profile, PlayCheck login kept), `GT_PROFILE` (gametechnology.io profile), `PLAYWRIGHT_BROWSERS_PATH`; scripts print progress lines (`PACKAGE {json}`, `Report: <path>`, ...) that the server parses. In the harness the scripts run with `--ndjson` instead (one JSON event per line: `log` / `round` / `report` / `result` / `error`; exit codes 0 / 1 / 2 — see `engines/pcpv/README.md`), so the Plugins never parse text.
 
 Server routes: `/api/settings`, `/api/check`, `/api/cases`, `/api/run`, `/api/resume-run`, `/api/stop`, `/api/reverify`, `/api/fetch-package`, `/api/reports`, `/api/state`, `/api/live`, `/api/import-key`, `/api/pick-file`, `/api/pick-folder`. Also: keep-awake while running (`SetThreadExecutionState`), localhost-only + same-origin JSON POST, report path check.
 

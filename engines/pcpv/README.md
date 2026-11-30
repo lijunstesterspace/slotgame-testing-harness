@@ -9,7 +9,7 @@ The tool's own web server and UI (`tool/`) are **not** part of this folder: the 
 |---|---|
 | Source | `playcheck-portugal-verification-tool-web` `main` at `147fc52` (v1.8.0) |
 | Imported paths | `app/`, `package.json` (history filtered to these paths) |
-| Added here | `package-lock.json` (from the v1.8.0 release build), `setup-runtime.ps1`, `.gitignore`, this file |
+| Added here | `package-lock.json` (from the v1.8.0 release build), `setup-runtime.ps1`, `.gitignore`, this file, `--ndjson` output (`app/lib/output.mjs`) |
 
 ## Runtime (not in git)
 
@@ -38,6 +38,30 @@ cmd = pcpv_runtime.command("preview", "--pkg", pkg_dir, "--out", out_dir)
 env = pcpv_runtime.engine_env({"AUTOTEST_DATA": run_dir, "AUTOTEST_CONFIG": cfg, "AUTOTEST_PROFILE": profile})
 await process_runner.run(cmd, work_dir=run_dir, env=env)
 ```
+
+## Machine-readable output (`--ndjson`)
+
+Every script accepts `--ndjson` (or env `PCPV_NDJSON=1`). Without it the output is the original human-readable text,
+byte for byte, so the standalone tool's `tool/server.mjs` keeps working. With it, **every stdout line is one JSON
+object** (`app/lib/output.mjs`; Python reader: `pcpv_runtime.parse_event`):
+
+| `type` | Fields | Emitted by |
+|---|---|---|
+| `log` | `level` (`info` / `warn`), `msg` | all; every `console.*` call is routed here, so stray library output cannot break the stream |
+| `round` | `data` | `play` (one played round: `label`, `txn`, `sessionId`, `seeds`, `win`, `eventShots`, …), `verify_session` (one verified round: `txn`, `caseId`, `round`, `status` = `PASS` / `FAIL` / `ERROR` / `NOT_PLAYED`, `failed`, `warnings`, `error`, `extra`, `facts`, `compare`), `preview` (one rendered transaction) |
+| `report` | `kind`, `path` | `verify_session` (`session`, `review-csv`), `preview` (`package-check`), `play` (`video`), `upload` (`testdata`) |
+| `result` | `data` | every script, at most once: the step's outcome (`verify_session`: `pass` / `fail` / `notPlayed` / `extra` / `transactions` / `report` / `review`; `play`: `sessionId`, `played`, `firstTxn`, `out`; `export_session`: `dir`, `transactions`, `missing`, `status`; `fetch_package`: the `PACKAGE` meta; `import_testdata`: `cases`, `rows`, `baseRounds`, `file` or `csv`; `upload`: `cases`, `rounds`, `file`; `preview`: counts + `profile` / `report`) |
+| `error` | `msg`, `code` | the step failed; the process exits with `code` |
+
+Every event also carries `"v": 1` and `"step"` (the script name). Exit codes, both modes:
+
+| Code | Meaning |
+|---|---|
+| 0 | the step ran to the end — FAIL / ERROR verdicts of rounds are results, not process errors |
+| 1 | runtime error: browser, network, upload, a round could not be played (play still emits its partial `result`), uncaught exception |
+| 2 | bad input / precondition found by the script: usage, folder not found, unreadable `.testdata`, not a JS PlayReview package, every transaction from another module, bad gametechnology.io URL |
+
+A step killed from outside (Stop) has no exit code of its own. `import_testdata` also takes `--out <file>`.
 
 ## Updating from the tool repository
 

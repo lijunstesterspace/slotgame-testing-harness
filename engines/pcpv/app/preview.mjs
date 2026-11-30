@@ -12,16 +12,19 @@ import { alphabetFromPackage } from './lib/host/alphabet.mjs';
 import { dumpSources } from './lib/host/sourcemap.mjs';
 import { readVeyron } from './lib/local.mjs';
 import { decodePortugal, useAlphabet, L2ID } from './lib/portugal.mjs';
+import { createOutput, EXIT } from './lib/output.mjs';
+
+const out = createOutput('preview'); // --ndjson: machine-readable output (lib/output.mjs)
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((a, x, i, all) => (x.startsWith('--') ? [...a, [x.slice(2), all[i + 1] && !all[i + 1].startsWith('--') ? all[i + 1] : true]] : a), []));
-if (!args.pkg) { console.log('usage: node app/preview.mjs --pkg <package folder> [--veyron <file|folder>] [--out <folder>] [--lang en,pt] [--currency USD] [--sources]'); process.exit(1); }
+if (!args.pkg) out.fail('usage: node app/preview.mjs --pkg <package folder> [--veyron <file|folder>] [--out <folder>] [--lang en,pt] [--currency USD] [--sources] [--ndjson]', { code: EXIT.INPUT });
 const pkg = loadPackage(path.resolve(args.pkg));
 const OUT = path.resolve(args.out ?? path.join(process.cwd(), `preview_${pkg.manifest?.game_name ?? 'package'}`));
 fs.mkdirSync(OUT, { recursive: true });
 const e = (x) => String(x ?? '').replace(/[<&>"]/g, (c) => ({ '<': '&lt;', '&': '&amp;', '>': '&gt;', '"': '&quot;' })[c]);
 
 // ---------------------------------------------------------------- L0: package profile
-if (pkg.type !== 'js') { console.log(`${pkg.dir}: ${pkg.type} package – this preview only runs JS PlayReview packages`); process.exit(2); }
+if (pkg.type !== 'js') out.fail(`${pkg.dir}: ${pkg.type} package – this preview only runs JS PlayReview packages`, { code: EXIT.INPUT });
 const alpha = alphabetFromPackage(pkg);
 if (alpha.ids) useAlphabet(alpha.ids);
 const langKeys = Object.fromEntries(pkg.languages.map((l) => [l, Object.keys(JSON.parse(fs.readFileSync(path.join(pkg.languagesDir, `${l}.json`), 'utf8').replace(/^﻿/, '')))]));
@@ -39,7 +42,7 @@ const profile = {
   languages: pkg.languages, images: pkg.images, hostGlobals: HOST_GLOBALS, issues: pkg.issues,
 };
 fs.writeFileSync(path.join(OUT, 'profile.json'), JSON.stringify(profile, null, 2));
-if (args.sources) console.log(`TS sources: ${dumpSources(pkg, path.join(OUT, 'sources'))} files -> ${path.join(OUT, 'sources')}`);
+if (args.sources) out.log(`TS sources: ${dumpSources(pkg, path.join(OUT, 'sources'))} files -> ${path.join(OUT, 'sources')}`);
 
 // ---------------------------------------------------------------- transactions
 const files = [];
@@ -69,7 +72,8 @@ for (const f of files) {
     });
   } catch (err) { row.errors = [err.message]; }
   rows.push(row);
-  console.log(`${txn}: ${row.errors?.length ? 'ERROR ' + row.errors[0] : 'ok'}${row.portugalError ? ' · Portugal ERROR ' + row.portugalError : ''}`);
+  out.round({ txn, module: row.module ?? null, status: row.errors?.length || row.portugalError ? 'ERROR' : 'ok', errors: row.errors ?? [], portugalError: row.portugalError ?? null, portugalLength: row.portugalLength ?? null },
+    `${txn}: ${row.errors?.length ? 'ERROR ' + row.errors[0] : 'ok'}${row.portugalError ? ' · Portugal ERROR ' + row.portugalError : ''}`);
 }
 
 // ---------------------------------------------------------------- report
@@ -94,4 +98,6 @@ if (rows.length) {
   h += '</table>';
 } else if (args.veyron) h += '<p class="warn">No Veyron transactions found (expected GTP transaction JSON with "EventData", or RecordedGames XML).</p>';
 fs.writeFileSync(path.join(OUT, 'package-check.html'), h);
-console.log(`Report: ${path.join(OUT, 'package-check.html')}`);
+out.report('package-check', path.join(OUT, 'package-check.html'), `Report: ${path.join(OUT, 'package-check.html')}`);
+out.result({ out: OUT, profile: path.join(OUT, 'profile.json'), report: path.join(OUT, 'package-check.html'), gameName: pkg.info.gameName ?? null, moduleIds: pkg.info.moduleIds ?? [],
+  packageErrors: pkg.issues.filter((i) => i.level === 'error').length, packageWarnings: pkg.issues.filter((i) => i.level !== 'error').length, transactions: rows.length, transactionsWithErrors: rows.filter(bad).length });

@@ -6,8 +6,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, dataDirs } from './lib/config.mjs';
 import { createCore } from './lib/core.mjs';
+import { createOutput } from './lib/output.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const out = createOutput('play'); // --ndjson: machine-readable output (lib/output.mjs)
 const cfg = loadConfig(HERE);
 const N = +(process.argv[2] ?? 1);
 const DD = dataDirs(HERE);
@@ -37,7 +39,7 @@ const onPayload = (text, src) => {
 game.on('response', async (r) => { if (/json|text|plain|octet/.test(r.headers()['content-type'] ?? '')) try { onPayload(await r.text(), r.url()); } catch {} });
 game.on('websocket', (ws) => ws.on('framereceived', (f) => onPayload(typeof f.payload === 'string' ? f.payload : f.payload?.toString(), 'ws')));
 await game.goto(cfg.gameUrl);
-console.log('loading game 30s…');
+out.log('loading game 30s…');
 await game.waitForTimeout(30000);
 await game.screenshot({ path: path.join(OUT, 'loaded.png') });
 // dismiss the splash ("PRESS ANYWHERE TO CONTINUE")
@@ -61,7 +63,7 @@ const summary = (label) => {
     seeds: captured.map((x) => [...x.matchAll(/<PreGen batch="(\d+)" index="(\d+)"/g)].map((m) => m[1] + '/' + m[2]).join(' ')).filter(Boolean),
     win: attr(captured[0] ?? '', 'Financial', 'totalWin'), eventShots: [...eventShots].sort((a, b) => +a.match(/_ev(\d+)/)[1] - +b.match(/_ev(\d+)/)[1]), nextStage: attr(last, 'Slot', 'nextStage') };
   rounds.push(r); fs.writeFileSync(path.join(OUT, `${label}_packets.json`), JSON.stringify(captured, null, 1));
-  console.log(JSON.stringify(r));
+  out.round(r, JSON.stringify(r));
 };
 try {
   // resume phase: a pending free-spin round from an earlier session plays out by itself / with clicks
@@ -69,7 +71,7 @@ try {
   const restored = all.some((p) => { const x = pkt(p.text); return x && /verb="Refresh"/.test(x) && /<Game state="[1-9]/.test(x); });
   if (restored) {
     roundStart = Date.now();
-    console.log('pending round restored – dismissing "Your game has been restored" and finishing it');
+    out.log('pending round restored – dismissing "Your game has been restored" and finishing it');
     await game.mouse.click(640, 444); // OK button
     for (let k = 0; k < 5 && !captured.length; k++) { await game.waitForTimeout(3000); await game.mouse.click(cfg.spin.continueClick.x, cfg.spin.continueClick.y); }
     if (!captured.length) { await game.keyboard.press(cfg.spin.key); await game.waitForTimeout(5000); }
@@ -91,12 +93,14 @@ try {
     summary(`spin${i + 1}`);
     await game.screenshot({ path: path.join(OUT, `spin${i + 1}.png`) });
   }
-} catch (e) { console.log('ERROR', e.message); }
+} catch (e) { out.error(e.message, { line: `ERROR ${e.message}` }); } // rounds played so far stay valid: result below
 finally {
   fs.writeFileSync(path.join(OUT, 'all_payloads.json'), JSON.stringify(all, null, 1));
   fs.writeFileSync(path.join(OUT, 'rounds.json'), JSON.stringify(rounds, null, 1));
-  console.log('sessionId', sessionId, 'OUT', OUT);
+  out.log(`sessionId ${sessionId} OUT ${OUT}`);
   const video = game.video();
   await ctx.close();
-  if (video) { const vf = path.basename(await video.path()); fs.renameSync(path.join(OUT, vf), path.join(OUT, 'session.webm')); rounds.forEach((r) => { r.video = 'session.webm'; }); fs.writeFileSync(path.join(OUT, 'rounds.json'), JSON.stringify(rounds, null, 1)); console.log('video', path.join(OUT, 'session.webm')); }
+  if (video) { const vf = path.basename(await video.path()); fs.renameSync(path.join(OUT, vf), path.join(OUT, 'session.webm')); rounds.forEach((r) => { r.video = 'session.webm'; }); fs.writeFileSync(path.join(OUT, 'rounds.json'), JSON.stringify(rounds, null, 1)); out.report('video', path.join(OUT, 'session.webm'), `video ${path.join(OUT, 'session.webm')}`); }
+  const spins = rounds.filter((r) => r.label !== 'resume');
+  out.result({ sessionId: sessionId ?? null, out: OUT, requested: N, played: spins.length, resumed: rounds.length > spins.length, firstTxn: spins[0]?.txn ? +spins[0].txn : null, rounds: path.join(OUT, 'rounds.json') });
 }

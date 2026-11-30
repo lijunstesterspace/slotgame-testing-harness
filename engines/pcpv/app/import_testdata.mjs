@@ -1,13 +1,21 @@
 // Convert a folder of .testdata files into cases.csv rows (one row per <Spin>; Key/loginName/moduleID dropped).
 //   node autotest/import_testdata.mjs "<folder with .testdata>" > autotest/cases_v96.csv
 // "expected" is pre-filled only where the testdata itself says it (comment / Random / file name) – review it.
+//   --out <file>  write the csv to <file> instead of stdout
+//   --ndjson      machine-readable output (lib/output.mjs): one "result" with the case ids and counts
+//                 (plus the csv text itself when there is no --out); a bad .testdata file exits 2 with its name
 import fs from 'node:fs';
 import path from 'node:path';
 import { testDataToRows } from './lib/cheats.mjs';
+import { createOutput, EXIT } from './lib/output.mjs';
 
+const out = createOutput('import_testdata');
 const dir = process.argv[2];
+const outFile = process.argv.includes('--out') ? path.resolve(process.argv[process.argv.indexOf('--out') + 1] ?? '') : null;
+if (!dir || dir.startsWith('--') || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) out.fail(`usage: import_testdata.mjs <folder with .testdata> [--out <file>] [--ndjson] (folder not found: ${dir ?? '-'})`, { code: EXIT.INPUT });
 const q = (s) => (/[",\n]/.test(String(s)) ? `"${String(s).replace(/"/g, '""')}"` : String(s));
 const lines = ['case_id,stage,comment,batch,index,token,random,expected,note'];
+const caseIds = []; let baseRounds = 0;
 
 function guess(file, row, isLastBaseRoundWithFs) {
   const e = [];
@@ -31,11 +39,16 @@ function guess(file, row, isLastBaseRoundWithFs) {
 
 for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.testdata')).sort()) {
   const id = f.replace(/\.testdata$/, '');
-  const rows = testDataToRows(fs.readFileSync(path.join(dir, f), 'utf8'));
+  let rows;
+  try { rows = testDataToRows(fs.readFileSync(path.join(dir, f), 'utf8')); } catch (e) { out.fail(`${f}: ${e.message}`, { code: EXIT.INPUT }); }
+  caseIds.push(id); baseRounds += rows.filter((r) => r.stage === 'BaseGame').length;
   rows.forEach((r, i) => {
     const hasFs = r.stage === 'BaseGame' && rows[i + 1]?.stage === 'FreeSpin';
     const exp = r.stage === 'BaseGame' ? guess(id, r, hasFs) : '';
     lines.push([id, r.stage, r.comment, r.batch, r.index, r.token, r.random, exp, exp ? 'auto-filled, review' : ''].map(q).join(','));
   });
 }
-process.stdout.write('\uFEFF' + lines.join('\r\n') + '\r\n'); // BOM + CRLF so Excel opens it cleanly
+const csv = '\uFEFF' + lines.join('\r\n') + '\r\n'; // BOM + CRLF so Excel opens it cleanly
+if (outFile) fs.writeFileSync(outFile, csv);
+else if (!out.ndjson) process.stdout.write(csv);
+out.result({ cases: caseIds, rows: lines.length - 1, baseRounds, file: outFile, csv: outFile ? null : csv.slice(1) });

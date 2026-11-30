@@ -4,6 +4,15 @@
 
 > **Synced with code at**: `4b02a9a` (2026-11-16, release 1.2.2). Every feature commit should update this document in the same PR; doc-only catch-up revisions go on the `docs/design-doc-sync` branch (see `CLAUDE.md`).
 
+> **Revision note (2026-11-30, PCPV engine `--ndjson` output — no app version change)**
+>
+> Still groundwork: no Plugin calls the engine yet (planned / not implemented: the `pcpv_*` Plugins, phase P1).
+>
+> - Every `engines/pcpv/app` script accepts `--ndjson`: each stdout line is one JSON event (`log` / `round` / `report` / `result` / `error`, with `"v": 1` and `"step"`), produced by the new `engines/pcpv/app/lib/output.mjs`. Exit codes: 0 ran to the end (FAIL verdicts are results), 1 runtime error, 2 bad input / precondition. Without the flag the text output is unchanged (checked byte for byte against the tool for `preview`, `import_testdata`, `verify_session`), so the standalone tool keeps working. Contract table: `engines/pcpv/README.md`.
+> - `import_testdata.mjs` takes `--out <file>`; an unreadable `.testdata` file or a missing folder exits 2 with the file name.
+> - `server/infra/pcpv_runtime.py`: `parse_event` (anything that is not a valid event becomes a `warn` log carrying the raw line), `EVENT_TYPES`, `EXIT_OK` / `EXIT_ERROR` / `EXIT_INPUT`, and `command(..., ndjson=True)`.
+> - New test file `tests/test_pcpv_ndjson.py` (15 tests; the node-based ones are skipped when no node is available).
+
 > **Revision note (2026-11-30, PCPV engine imported — no app version change)**
 >
 > Groundwork for the PlayCheck & Portugal Outcome Verification scenario (`docs/pcpv-integration-plan.md`). No Plugin, scenario, pipeline, param, route or report format was added; nothing calls the engine yet (planned / not implemented: the `pcpv_*` Plugins, phase P1).

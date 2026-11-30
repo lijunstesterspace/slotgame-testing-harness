@@ -24,6 +24,12 @@ from typing import Mapping
 PLAYWRIGHT_VERSION = "1.49.1"
 # Browsers the engine uses (chromium for play / export / fetch_package, ffmpeg for play's video).
 REQUIRED_BROWSERS = ("chromium", "ffmpeg")
+# Machine-readable output of the scripts (--ndjson, engines/pcpv/app/lib/output.mjs): one JSON object per stdout line,
+# {"v": 1, "type": <EVENT_TYPES>, "step": <script>, ...}. Exit codes: 0 ran to the end (FAIL verdicts are results),
+# 1 runtime error, 2 bad input / precondition.
+NDJSON_VERSION = 1
+EVENT_TYPES = ("log", "round", "report", "result", "error")
+EXIT_OK, EXIT_ERROR, EXIT_INPUT = 0, 1, 2
 # Standalone CLI scripts in engines/pcpv/app (see docs/pcpv-integration-plan.md section 2).
 SCRIPTS = (
     "import_testdata", "upload", "play", "export_session", "verify_session", "fetch_package", "preview",
@@ -75,12 +81,30 @@ def engine_env(extra: Mapping[str, str] | None = None, base: Mapping[str, str] |
     return env
 
 
-def command(name: str, *args: str) -> list[str]:
-    """``[node, engines/pcpv/app/<name>.mjs, *args]``; raises if no node is available."""
+def command(name: str, *args: object, ndjson: bool = False) -> list[str]:
+    """``[node, engines/pcpv/app/<name>.mjs, *args]`` (+ ``--ndjson``); raises if no node is available."""
     node = node_executable()
     if node is None:
         raise RuntimeError("PCPV engine: no node.exe - run engines\\pcpv\\setup-runtime.ps1")
-    return [str(node), str(script_path(name)), *map(str, args)]
+    return [str(node), str(script_path(name)), *map(str, args), *(["--ndjson"] if ndjson else [])]
+
+
+def parse_event(line: str) -> dict:
+    """One stdout line of a script started with ``--ndjson`` -> its event dict.
+
+    Anything that is not a valid event (it should not happen: the engine routes every console call into the stream,
+    but e.g. a native crash message could still appear) comes back as a ``warn`` log event carrying the raw text,
+    so nothing is lost and callers only ever handle the five event types.
+    """
+    text = line.strip()
+    try:
+        event = json.loads(text)
+    except ValueError:
+        event = None
+    if (not isinstance(event, dict) or event.get("v") != NDJSON_VERSION
+            or event.get("type") not in EVENT_TYPES):
+        return {"v": NDJSON_VERSION, "type": "log", "step": None, "level": "warn", "msg": text}
+    return event
 
 
 @dataclass

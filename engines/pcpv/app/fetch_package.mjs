@@ -7,20 +7,23 @@
 // in "Edit build" (api/v1/playcheck/api/package/release/<releaseId>), requested inside the page with the page's own login.
 // Output: <out>\GTP-PlayCheck-Package_<releaseId>.zip and <out>\GTP-PlayCheck-Package_<releaseId>\ (+ gametechnology.json)
 // Last stdout line: PACKAGE {"dir": <folder with playreview.manifest.json>, "releaseId", "label", ...}
+// --ndjson: the same as a "result" event (lib/output.mjs); errors exit 1, bad arguments / URL exit 2.
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createOutput, EXIT } from './lib/output.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const out = createOutput('fetch_package');
 const args = Object.fromEntries(process.argv.slice(2).reduce((a, x, i, all) => (x.startsWith('--') ? [...a, [x.slice(2), all[i + 1] && !all[i + 1].startsWith('--') ? all[i + 1] : true]] : a), []));
-const fail = (msg) => { console.log(`ERROR ${msg}`); process.exit(1); };
-if (!args.url || !args.out) fail('usage: node app/fetch_package.mjs --url <Regulatory assets URL> --out <folder> [--release <id>] [--force]');
+const fail = (msg, code = EXIT.ERROR) => out.fail(msg, { code, line: `ERROR ${msg}` });
+if (!args.url || !args.out) fail('usage: node app/fetch_package.mjs --url <Regulatory assets URL> --out <folder> [--release <id>] [--force] [--ndjson]', EXIT.INPUT);
 
-let pageUrl; try { pageUrl = new URL(args.url); } catch { fail(`Not a URL: ${args.url}`); }
-if (!/(^|\.)gametechnology\.io$/i.test(pageUrl.hostname)) fail('The URL must be a gametechnology.io page (…/games/<id>-<name>/projects/<id>/dev/regulatoryAssets)');
+let pageUrl; try { pageUrl = new URL(args.url); } catch { fail(`Not a URL: ${args.url}`, EXIT.INPUT); }
+if (!/(^|\.)gametechnology\.io$/i.test(pageUrl.hostname)) fail('The URL must be a gametechnology.io page (…/games/<id>-<name>/projects/<id>/dev/regulatoryAssets)', EXIT.INPUT);
 const gameId = pageUrl.pathname.match(/\/games\/(\d+)/)?.[1];
-if (!gameId) fail('Cannot read the game id from the URL (expected …/games/4905-hyperhowlpowercombo/…)');
+if (!gameId) fail('Cannot read the game id from the URL (expected …/games/4905-hyperhowlpowercombo/…)', EXIT.INPUT);
 const OUT = path.resolve(args.out); fs.mkdirSync(OUT, { recursive: true });
 const PROFILE = process.env.GT_PROFILE ?? path.join(ROOT, 'data', 'profile-gametechnology');
 const LOGIN_WAIT_MS = 5 * 60 * 1000;
@@ -33,19 +36,19 @@ try {
   // the page loads the build list itself; keep that answer
   let builds = null;
   page.on('response', async (r) => { if (r.ok() && /\/api\/v1\/artifacts\/games\/\d+\?type=playCheckBuild/.test(r.url())) { try { builds = await r.json(); } catch {} } });
-  console.log(`Opening ${pageUrl.href}`);
+  out.log(`Opening ${pageUrl.href}`);
   await page.goto(pageUrl.href, { waitUntil: 'domcontentloaded', timeout: 120000 });
 
   const t0 = Date.now(); let told = false;
   while (!builds) {
     if (Date.now() - t0 > LOGIN_WAIT_MS) fail('Not signed in to gametechnology.io after 5 minutes – run again and sign in (GamesGlobalOkta) in the browser window');
     if (!told && !/^www\.gametechnology\.io$|^gametechnology\.io$/i.test(new URL(page.url()).hostname)) {
-      console.log('Sign in to gametechnology.io in the browser window that opened (click GamesGlobalOkta). Only needed the first time – the tool keeps the login.');
+      out.log('Sign in to gametechnology.io in the browser window that opened (click GamesGlobalOkta). Only needed the first time – the tool keeps the login.');
       told = true;
     }
     await page.waitForTimeout(1000);
   }
-  if (told) console.log('Signed in.');
+  if (told) out.log('Signed in.');
 
   const list = builds.filter((b) => !b.archived).map((b) => ({
     artifactId: b.id, label: b.label, created: b.dateCreated, pinned: b.isPinned,
@@ -56,11 +59,11 @@ try {
     modules: (b.payoutVariants ?? []).map((v) => `${v.payoutShortName ?? '?'}=${v.moduleId}`),
   })).filter((b) => b.releaseId).sort((a, b) => (a.created < b.created ? 1 : -1));
   if (!list.length) fail(`No PlayCheck build with a release id on this page (game ${gameId})`);
-  console.log(`PlayCheck builds: ${list.slice(0, 5).map((b) => `${b.label} (${b.releaseId})`).join(', ')}${list.length > 5 ? ', …' : ''}`);
+  out.log(`PlayCheck builds: ${list.slice(0, 5).map((b) => `${b.label} (${b.releaseId})`).join(', ')}${list.length > 5 ? ', …' : ''}`);
   const pick = args.release ? list.find((b) => String(b.releaseId) === String(args.release)) : list[0];
   if (!pick) fail(`Release ${args.release} not found in the build list`);
-  if (!pick.buildOk) console.log(`WARNING: the build pipeline of ${pick.label} did not finish with Success`);
-  console.log(`Selected: ${pick.label} · release ${pick.releaseId} · created ${pick.created}${pick.createdBy ? ' by ' + pick.createdBy : ''} · Portugal tool ${pick.portugal ? 'yes' : 'no'} · ${pick.modules.join(' ')}`);
+  if (!pick.buildOk) out.log(`WARNING: the build pipeline of ${pick.label} did not finish with Success`, 'warn');
+  out.log(`Selected: ${pick.label} · release ${pick.releaseId} · created ${pick.created}${pick.createdBy ? ' by ' + pick.createdBy : ''} · Portugal tool ${pick.portugal ? 'yes' : 'no'} · ${pick.modules.join(' ')}`);
 
   const name = `GTP-PlayCheck-Package_${pick.releaseId}`;
   const zip = path.join(OUT, `${name}.zip`), dir = path.join(OUT, name);
@@ -71,9 +74,9 @@ try {
     return null;
   };
   let root = findRoot(dir);
-  if (root && !args.force) console.log(`Already downloaded: ${root} (use --force to download again)`);
+  if (root && !args.force) out.log(`Already downloaded: ${root} (use --force to download again)`);
   else {
-    console.log(`Downloading ${name}.zip …`);
+    out.log(`Downloading ${name}.zip …`);
     const got = await page.evaluate(async ({ url }) => {
       const key = Object.keys(localStorage).find((k) => k.startsWith('CognitoIdentityServiceProvider.') && k.endsWith('.accessToken'));
       const r = await fetch(url, { headers: key ? { Authorization: `Bearer ${localStorage.getItem(key)}` } : {} });
@@ -87,7 +90,7 @@ try {
     const bytes = Buffer.from(got.b64, 'base64');
     if (bytes.readUInt32LE(0) !== 0x04034b50) fail(`The download is not a zip file (${got.type}, ${bytes.length} bytes)`);
     fs.writeFileSync(zip, bytes);
-    console.log(`Saved ${zip} (${(bytes.length / 1048576).toFixed(1)} MB)`);
+    out.log(`Saved ${zip} (${(bytes.length / 1048576).toFixed(1)} MB)`);
     if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
     // Windows 10+ ships bsdtar (reads zip); PowerShell Expand-Archive as fallback
@@ -97,9 +100,9 @@ try {
     if (err) fail(`Unzip failed: ${String(err).trim().slice(0, 300)}`);
     root = findRoot(dir);
     if (!root) fail(`Unzipped to ${dir}, but there is no playreview.manifest.json in it`);
-    console.log(`Unzipped to ${root}`);
+    out.log(`Unzipped to ${root}`);
   }
   const meta = { dir: root, zip: fs.existsSync(zip) ? zip : null, gameId: +gameId, page: pageUrl.href, ...pick, downloaded: new Date().toISOString() };
   fs.writeFileSync(path.join(dir, 'gametechnology.json'), JSON.stringify(meta, null, 2));
-  console.log(`PACKAGE ${JSON.stringify(meta)}`);
+  out.result(meta, `PACKAGE ${JSON.stringify(meta)}`);
 } finally { await ctx.close(); }

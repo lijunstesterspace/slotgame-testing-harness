@@ -154,7 +154,7 @@ for (const [i, t] of txns.entries()) {
   const bad = (r.checks ?? []).filter((c) => !c.ok && !c.warn);
   console.log(`${t.txn} ${r.id} r${r.round}: ${r.error ? 'ERROR ' + r.error : bad.length ? 'FAIL ' + bad.map((c) => c.name).join('; ') : 'PASS'}`);
 }
-for (const mm of missing) results.push({ id: mm.caseId, round: mm.n, comment: mm.round.comment, expectedUsed: mm.round.expected, error: 'Not played – no transaction used this round’s seed.' });
+for (const mm of missing) { results.push({ id: mm.caseId, round: mm.n, comment: mm.round.comment, expectedUsed: mm.round.expected, error: 'Not played – no transaction used this round’s seed.' }); console.log(`- ${mm.caseId} r${mm.n}: NOT PLAYED`); }
 writeReport(results);
 // review sheet for the tester: one row per transaction, verdict filled by hand
 const st = (r) => (r.error ? 'ERROR' : (r.checks ?? []).some((c) => !c.ok && !c.warn) ? 'FAIL' : 'PASS');
@@ -163,4 +163,8 @@ fs.writeFileSync(path.join(OUT, 'review.csv'), '\uFEFFtxn,case,round,comment,exp
   + review.map((r) => [r.txn, r.id, r.round, r.comment, r.expectedUsed, st(r), st(r) !== 'PASS' || /FS_|JACKPOT|UPGRADE|COLLECT/.test(r.expectedUsed ?? '') ? 'yes' : 'sample', r.compareFile, '', '', ''].map(q).join(',')).join('\n') + '\n');
 console.log('Review sheet:', path.join(OUT, 'review.csv'));
 if (online) await online.ctx.close();
+{ // totals over every report row (the tool shows these): not-played rounds count as FAIL
+  const bad = (r) => r.error || (r.checks ?? []).some((c) => !c.ok && !c.warn);
+  console.log('RESULT ' + JSON.stringify({ pass: results.filter((r) => !bad(r)).length, fail: results.filter(bad).length, notPlayed: missing.length, extra: mapping.filter((x) => x.extra).length }));
+}
 console.log('Report:', path.join(OUT, 'index.html'));

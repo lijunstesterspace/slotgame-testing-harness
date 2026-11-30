@@ -2,6 +2,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createLocalRenderer, readVeyron } from './local.mjs';
+import { alphabetFromPackage } from './host/alphabet.mjs';
+import { useAlphabet, useSymbolImages } from './portugal.mjs';
 import { rowsToRounds } from './cheats.mjs';
 import { view, evaluateExpected, expectationFromComment, checkCheatHit, checkPortugal, checkPlayCheck, extractPlayCheckFeatures, EXPECTATION_NAMES } from './expect.mjs';
 
@@ -10,6 +12,12 @@ export function createCore({ cfg, HERE, OUT }) {
   fs.mkdirSync(OUT, { recursive: true });
   const pkg = rel(cfg.playcheckPackage);
   const render = createLocalRenderer(pkg, { currency: cfg.currency, imagePath: path.relative(OUT, path.join(pkg, 'images')).replace(/\\/g, '/') });
+  // the active game: Portugal alphabet from config, else from the package's own portugal_processor sources
+  const host = render.host;
+  const alpha = cfg.portugalAlphabet ? { ids: cfg.portugalAlphabet, source: 'config.portugalAlphabet' } : alphabetFromPackage(host.pkg);
+  if (alpha.ids) useAlphabet(alpha.ids); else console.warn(`Portugal alphabet: ${alpha.reason} – using the game100 table`);
+  useSymbolImages(host.pkg.images);
+  const gameName = host.pkg.info.gameName ?? 'game';
   function parseCsv(text) {
     const rows = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('#'))
       .map((l) => [...l.matchAll(/("([^"]*(?:""[^"]*)*)"|[^,]*)(,|$)/g)].slice(0, -1).map((m) => (m[2] !== undefined ? m[2].replace(/""/g, '"') : m[1]).trim()));
@@ -51,6 +59,8 @@ export function createCore({ cfg, HERE, OUT }) {
     const v = view(local.selected, meta);
     const checks = [];
     local.pages.filter((p) => p.error).forEach((p) => checks.push({ name: `PLAYCHECK local render ${p.file}`, ok: false, detail: p.error }));
+    local.pages.filter((p) => p.issues?.length).forEach((p) => checks.push({ name: `PLAYCHECK local output event ${p.event_id}`, ok: false, warn: true, detail: p.issues.join('; ') }));
+    if (local.missingGlobals?.length) checks.push({ name: 'PLAYCHECK host globals', ok: false, detail: `the package uses platform globals the tool does not provide: ${local.missingGlobals.join(', ')}` });
     checks.push(...checkCheatHit(v, round));
     checks.push(...checkPortugal(v, local, onlinePortugal));
     if (clientResponses) {
@@ -72,9 +82,9 @@ export function createCore({ cfg, HERE, OUT }) {
   function writeReport(results) {
     const cls = (c) => (c.ok ? 'ok' : c.warn ? 'warn' : 'ko');
     const status = (r) => (r.error ? 'ERROR' : r.checks.some((c) => !c.ok && !c.warn) ? 'FAIL' : r.checks.some((c) => !c.ok) ? 'PASS (warnings)' : 'PASS');
-    let h = `<!doctype html><meta charset="utf-8"><title>game100 PlayCheck/Portugal autotest</title><style>body{font-family:sans-serif;margin:20px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}
+    let h = `<!doctype html><meta charset="utf-8"><title>${gameName} PlayCheck/Portugal autotest</title><style>body{font-family:sans-serif;margin:20px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}
     .ok{color:#1a7f37}.warn{color:#b26a00}.ko{color:#c62828;font-weight:bold}pre{white-space:pre-wrap;word-break:break-all;background:#f5f5f5;padding:6px;margin:2px 0}img.shot{max-width:45%;border:1px solid #ccc;margin:4px}ul.sum{list-style:none;padding:0;font-size:16px}ul.sum li{margin:3px 0}.why{font-size:12px;font-weight:normal;color:#555;margin-left:22px}.facts{color:#333}img.thumb{width:360px;border:1px solid #ccc}details{margin:8px 0 4px;color:#555}summary{cursor:pointer}</style>
-    <h1>game100 – PlayCheck / Portugal autotest (GTP${cfg.gtp})</h1><table><tr><th>Case</th><th>Round</th><th>Comment</th><th>Expected</th><th>Txn</th><th>Result</th><th>Manual review</th></tr>`;
+    <h1>${gameName} – PlayCheck / Portugal autotest (GTP${cfg.gtp})</h1><table><tr><th>Case</th><th>Round</th><th>Comment</th><th>Expected</th><th>Txn</th><th>Result</th><th>Manual review</th></tr>`;
     results.forEach((r, i) => { const s = status(r); h += `<tr><td><a href="#c${i}">${r.id}</a></td><td>${r.round}</td><td>${r.comment ?? ''}</td><td>${r.expectedUsed ?? ''}</td><td>${r.txn ?? ''}</td><td class="${s.startsWith('PASS') ? (s === 'PASS' ? 'ok' : 'warn') : 'ko'}">${s}</td><td>${r.compareFile ? `<a href="${r.compareFile}">compare</a>` : ''}</td></tr>`; });
     h += '</table>' + (fs.existsSync(path.join(OUT, 'review.csv')) || true ? '<p><a href="review.csv">review.csv</a> – manual review sheet (one row per transaction)</p>' : '');
     // per round: plain-language result for testers; the raw check list stays available under "Technical details"
@@ -98,11 +108,11 @@ export function createCore({ cfg, HERE, OUT }) {
     });
     fs.writeFileSync(path.join(OUT, 'index.html'), h);
     const esc = (s) => String(s ?? '').replace(/[<&"]/g, (c) => ({ '<': '&lt;', '&': '&amp;', '"': '&quot;' })[c]);
-    fs.writeFileSync(path.join(OUT, 'junit.xml'), `<?xml version="1.0"?><testsuite name="game100-playcheck" tests="${results.length}">` + results.map((r) => {
+    fs.writeFileSync(path.join(OUT, 'junit.xml'), `<?xml version="1.0"?><testsuite name="${esc(gameName)}-playcheck" tests="${results.length}">` + results.map((r) => {
       const bad = (r.checks ?? []).filter((c) => !c.ok && !c.warn);
       return `<testcase classname="${esc(r.cheat)}" name="${esc(r.id)}">${r.error ? `<error message="${esc(r.error)}"/>` : bad.length ? `<failure message="${esc(bad.map((c) => c.name).join('; '))}">${esc(bad.map((c) => `${c.name}: ${c.detail}`).join('\n'))}</failure>` : ''}</testcase>`;
     }).join('') + '</testsuite>');
   }
 
-  return { rel, render, parseCsv, loadCases, findKey, findSlot, arr, verifyTransaction, writeReport };
+  return { rel, render, host, alpha, gameName, parseCsv, loadCases, findKey, findSlot, arr, verifyTransaction, writeReport };
 }

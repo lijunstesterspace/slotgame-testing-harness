@@ -6,13 +6,13 @@
 //   screenshots: game, online PlayCheck (every page), local render
 import fs from 'node:fs';
 import path from 'node:path';
-import { decodePortugal, ID2L } from './portugal.mjs';
+import { decodePortugal, ID2L, symbolImage } from './portugal.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[<&>"]/g, (c) => ({ '<': '&lt;', '&': '&amp;', '>': '&gt;', '"': '&quot;' })[c]);
 const arr = (x) => (x === undefined ? [] : Array.isArray(x) ? x : [x]);
 
 export function writeComparePage({ OUT, file, r, v, local, onlinePortugal, onlineF, localF, imgRel, links = [], shots = [], gameEvents = [] }) {
-  const img = (id, cls = '') => +id === 99 ? `<td class="${cls} empty" title="SYM99 (x) – empty position"></td>` : `<td class="${cls}"><img src="${imgRel}/sym_${id}.png" title="SYM${id} (${ID2L[id] ?? '?'})" onerror="this.replaceWith('${id}')"><div>${id}·${ID2L[id] ?? '?'}</div></td>`;
+  const img = (id, cls = '') => +id === 99 ? `<td class="${cls} empty" title="SYM99 (x) – empty position"></td>` : `<td class="${cls}"><img src="${imgRel}/${symbolImage(id)}" title="SYM${id} (${ID2L[id] ?? '?'})" onerror="this.replaceWith('${id}')"><div>${id}·${ID2L[id] ?? '?'}</div></td>`;
   const grid = (symbols, width, winSet = new Set(), diff = new Set()) => {
     let h = '<table class="g">';
     for (let i = 0; i < symbols.length; i += width) h += '<tr>' + symbols.slice(i, i + width).map((s, j) => img(s, [winSet.has(i + j) ? 'win' : '', diff.has(i + j) ? 'diff' : ''].join(' '))).join('') + '</tr>';
@@ -63,7 +63,7 @@ ul.sum{list-style:none;padding:0;font-size:16px}ul.sum li{margin:4px 0}.why{font
   if (onlineF && localF) {
     h += `<h2>PlayCheck reel tables: online vs local render</h2><p>Paired in page order. Red = cell differs.</p>`;
     const n = Math.max(onlineF.grids.length, localF.grids.length);
-    const cells = (g, other) => `<table class="g"><tr>${(g ?? []).map((c, k) => { const d = (other ?? [])[k] !== c ? 'diff' : ''; const m = /^sym_(\d+)/.exec(c); return m ? img(+m[1], d).replace(`sym_${m[1]}.png`, `${c}.png`) : `<td class="${d}">${esc(c)}</td>`; }).join('')}</tr></table>`;
+    const cells = (g, other) => `<table class="g"><tr>${(g ?? []).map((c, k) => { const d = (other ?? [])[k] !== c ? 'diff' : ''; const m = /^sym_?(\d+)/.exec(c); return m ? img(+m[1], d).replace(symbolImage(+m[1]), `${c}.png`) : `<td class="${d}">${esc(c)}</td>`; }).join('')}</tr></table>`;
     for (let k = 0; k < n; k++) h += `<h3>Table ${k + 1}</h3><div class="pair"><div><b>online</b>${cells(onlineF.grids[k], localF.grids[k])}</div><div><b>local</b>${cells(localF.grids[k], onlineF.grids[k])}</div></div>`;
   }
 

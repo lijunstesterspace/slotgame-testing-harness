@@ -115,6 +115,8 @@ export function checkPortugal(v, local, online) {
 // PlayCheck online page vs locally rendered page (features extracted the same way from both)
 export function checkPlayCheck(localF, onlineF) {
   const out = [];
+  // nothing extracted on either side is "cannot compare", never a pass (v1.5 passed empty == empty)
+  if (!localF.grids.length && !onlineF.grids.length) out.push({ name: 'PLAYCHECK reel grids extracted', ok: false, detail: 'no reel table found on the online page nor in the local render – cannot compare' });
   out.push({ name: 'PLAYCHECK reel grids online == local', ok: JSON.stringify(localF.grids) === JSON.stringify(onlineF.grids), detail: `local ${JSON.stringify(localF.grids)}\nonline ${JSON.stringify(onlineF.grids)}` });
   const missing = localF.amounts.filter((a) => !onlineF.amounts.includes(a));
   out.push({ name: 'PLAYCHECK amounts (local ⊆ online)', ok: missing.length === 0, detail: missing.length ? `missing online: ${missing.join(', ')}` : `${localF.amounts.length} amounts` });
@@ -124,11 +126,16 @@ export function checkPlayCheck(localF, onlineF) {
 
 // runs in the browser (page.evaluate) or on a DOM
 export function extractPlayCheckFeatures() {
-  const grids = [...document.querySelectorAll('table')].filter((t) => /REEL\s*1/i.test(t.innerText))
-    .map((t) => [...t.querySelectorAll('tr')].slice(1).flatMap((tr) => [...tr.querySelectorAll('td')].map((td) => (td.querySelector('img')?.getAttribute('src') ?? '').match(/(sym_[\d_]+)\.png/)?.[1] ?? (td.innerText.trim() || '-'))));
+  const symRe = /\/(sym_?[\d_]+)\.png/;
+  const cell = (td) => ('/' + (td.querySelector('img')?.getAttribute('src') ?? '')).match(symRe)?.[1] ?? (td.innerText.trim() || '-');
+  // game100: reel tables have a "REEL 1" header row; other games: any table with symbol images (all rows)
+  let tables = [...document.querySelectorAll('table')].filter((t) => /REEL\s*1/i.test(t.innerText));
+  const headed = tables.length > 0;
+  if (!headed) tables = [...document.querySelectorAll('table')].filter((t) => [...t.querySelectorAll('img')].some((i) => symRe.test('/' + (i.getAttribute('src') ?? ''))));
+  const grids = tables.map((t) => [...t.querySelectorAll('tr')].slice(headed ? 1 : 0).flatMap((tr) => [...tr.querySelectorAll('td')].map(cell)));
   // textContent, not innerText: online PlayCheck pages the events (1 2 3 … 16) and innerText only sees the visible one
   const body = document.body.cloneNode(true); body.querySelectorAll('script,style,noscript').forEach((e) => e.remove());
   const amounts = [...body.textContent.matchAll(/(\d[\d,]*\.\d{2})/g)].map((m) => m[1].replace(/,/g, ''));
-  const images = [...document.querySelectorAll('img')].map((i) => (i.getAttribute('src') ?? '').split('/').pop()).filter((s) => /^(sym_|spins_|jackpot_)/.test(s));
+  const images = [...document.querySelectorAll('img')].map((i) => (i.getAttribute('src') ?? '').split('/').pop()).filter((s) => /^(sym|spins_|jackpot_|coin)/.test(s));
   return { grids, amounts, images };
 }

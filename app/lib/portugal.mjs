@@ -1,7 +1,20 @@
-// Portugal string decoder. Letters = order of anvil_symbols in portugal_processor.js (== Output Guide table).
+// Portugal string decoder. Letters = order of the symbol table in the package's portugal_processor (== Output Guide table).
+// Default = game100; since v1.6 the tool calls useAlphabet() with the table read from the package (host/alphabet.mjs)
+// or from config.portugalAlphabet. The objects are updated in place so every importer sees the active game.
 export const IDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 20, 21, 22, 23, 24, 25, 30, 32, 33, 35, 36, 99];
-export const L2ID = Object.fromEntries(IDS.map((id, i) => [String.fromCharCode(97 + i), id]));
-export const ID2L = Object.fromEntries(IDS.map((id, i) => [id, String.fromCharCode(97 + i)]));
+export const L2ID = {};
+export const ID2L = {};
+export function useAlphabet(ids) {
+  IDS.splice(0, IDS.length, ...ids.map(Number));
+  for (const o of [L2ID, ID2L]) for (const k of Object.keys(o)) delete o[k];
+  IDS.forEach((id, i) => { L2ID[String.fromCharCode(97 + i)] = id; ID2L[id] = String.fromCharCode(97 + i); });
+}
+useAlphabet(IDS.slice());
+
+// symbol image file name for the comparison pages (game100/game99: sym_1.png, game104: sym1.png)
+let imageNames = [];
+export function useSymbolImages(names) { imageNames = names ?? []; }
+export function symbolImage(id) { return [`sym_${id}.png`, `sym${id}.png`].find((n) => imageNames.includes(n)) ?? `sym_${id}.png`; }
 
 export function decodePortugal(data) {
   const parts = String(data).split(/(?:^|#)(\d+):/).slice(1);

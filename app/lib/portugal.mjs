@@ -18,10 +18,12 @@ export function decodePortugal(data) {
       if (t === 'R') {
         if (tok[k + 1] === 'MV') { ev.wins.push({ letters: '', indexes: [] }); k += 1; continue; }
         const pos = tok[k + 2], indexes = [];
+        if (tok[k + 1] === undefined || pos === undefined || !/^\d*$/.test(pos)) { ev.errors.push(`bad win segment "${tok.slice(k, k + 3).join('#')}" (expected R#<letters>#<positions>)`); ev.wins.push({ letters: tok[k + 1] ?? '', indexes }); k += 3; continue; }
         for (let j = 0; j + 1 < pos.length; j += 2) indexes.push(+pos[j + 1] * width + +pos[j]);
         ev.wins.push({ letters: tok[k + 1], indexes });
         k += 3;
-      } else if (t === 'MV') { ev.mv = +tok[k + 1]; k += 2; }
+      } else if (['MV', 'MT', 'MG', 'JP'].includes(t) && !/^-?\d+(\.\d+)?$/.test(tok[k + 1] ?? '')) { ev.errors.push(`${t} without a number (got "${tok[k + 1] ?? ''}")`); k += 2; }
+      else if (t === 'MV') { ev.mv = +tok[k + 1]; k += 2; }
       else if (t === 'MT') { ev.mt = +tok[k + 1]; k += 2; }
       else if (t === 'MG') { const w = ev.wins[ev.wins.length - 1]; if (w && w.mg === undefined) w.mg = +tok[k + 1]; k += 2; }
       else if (t === 'JP') { ev.jp += +tok[k + 1]; k += 2; }

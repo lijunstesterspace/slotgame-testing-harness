@@ -26,7 +26,8 @@ nav a{margin-right:14px}table.g{border-collapse:collapse;margin:4px}table.g td{b
 td.win{outline:3px solid #2e7d32;outline-offset:-3px;background:#e8f5e9}td.diff{outline:3px solid #c62828;outline-offset:-3px;background:#ffebee}
 .pair{display:flex;gap:24px;align-items:flex-start;flex-wrap:wrap}.pair>div{border:1px solid #eee;padding:6px}pre{white-space:pre-wrap;word-break:break-all;background:#f5f5f5;padding:6px}
 mark{background:#ffcdd2}img.shot{max-width:100%;border:1px solid #ccc}.shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:12px}
-ul.sum{list-style:none;padding:0;font-size:16px}ul.sum li{margin:4px 0}.why{font-size:12px;font-weight:normal;color:#555;margin-left:22px}.muted{color:#888}.crop{display:block;width:360px;height:280px;overflow:hidden;border:1px solid #ccc}.crop img{width:640px;margin-left:-225px;margin-top:-50px}code.seg{display:block;max-width:340px;word-break:break-all;font-size:11px;background:#f5f5f5;margin-top:4px;padding:3px}.lg{padding:0 4px}.lg.win{outline:2px solid #2e7d32;background:#e8f5e9}.lg.diff{outline:2px solid #c62828;background:#ffebee}</style>
+ul.sum{list-style:none;padding:0;font-size:16px}ul.sum li{margin:4px 0}.why{font-size:12px;font-weight:normal;color:#555;margin-left:22px}.muted{color:#888}.crop{display:block;width:360px;height:280px;overflow:hidden;border:1px solid #ccc}.crop img{width:640px;margin-left:-225px;margin-top:-50px}code.seg{display:block;max-width:340px;word-break:break-all;font-size:11px;background:#f5f5f5;margin-top:4px;padding:3px}.lg{padding:0 4px}.lg.win{outline:2px solid #2e7d32;background:#e8f5e9}.lg.diff{outline:2px solid #c62828;background:#ffebee}
+table.pc td{width:80px;height:auto;padding:4px;font-size:12px;vertical-align:middle}table.pc img{width:56px;height:56px}table.pc td.hd{background:#eee;font-weight:bold;color:#333}table.pc td.hd.diff{background:#ffebee}table.pc td.hdw{outline:3px solid #f9a825;outline-offset:-3px;background:#fff8e1}</style>
 <p><a href="index.html">← all transactions</a></p>
 <h1>txn ${r.txn} · ${esc(r.id)} · round ${r.round} · <span class="${status === 'PASS' ? 'ok' : 'ko'}">${status}</span></h1>
 <p>${r.comment ? `test case comment: <i>${esc(r.comment)}</i> · ` : ''}expected: <b>${esc(r.expectedUsed ?? '')}</b> · wager ${v.wager / 100} · payout ${v.payout / 100} · ${v.evs.length} event(s)</p>
@@ -61,10 +62,25 @@ ul.sum{list-style:none;padding:0;font-size:16px}ul.sum li{margin:4px 0}.why{font
 
   // PlayCheck online vs local
   if (onlineF && localF) {
-    h += `<h2>PlayCheck reel tables: online vs local render</h2><p>Paired in page order. Red = cell differs.</p>`;
-    const n = Math.max(onlineF.grids.length, localF.grids.length);
+    h += `<h2>PlayCheck reel tables: online vs local render</h2><p>Paired in page order. Red = cell differs. <span class="lg" style="outline:2px solid #f9a825;background:#fff8e1">Yellow</span> = header label text differs only (warning, not part of the verdict).</p>`;
+    const n = Math.max(onlineF.grids.length, localF.grids.length, onlineF.layouts?.length ?? 0, localF.layouts?.length ?? 0);
     const cells = (g, other) => `<table class="g"><tr>${(g ?? []).map((c, k) => { const d = (other ?? [])[k] !== c ? 'diff' : ''; const m = /^sym_?(\d+)/.exec(c); return m ? img(+m[1], d).replace(symbolImage(+m[1]), `${c}.png`) : `<td class="${d}">${esc(c)}</td>`; }).join('')}</tr></table>`;
-    for (let k = 0; k < n; k++) h += `<h3>Table ${k + 1}</h3><div class="pair"><div><b>online</b>${cells(onlineF.grids[k], localF.grids[k])}</div><div><b>local</b>${cells(localF.grids[k], onlineF.grids[k])}</div></div>`;
+    // laid out like the PlayCheck page itself: header rows (G-R-A-N-D, REEL 1..5) on top, one column per reel, amount under the symbol
+    const layout = (L, other) => {
+      const firstSym = L.findIndex((row) => row.some((c) => c.sym));
+      return '<table class="g pc">' + L.map((row, ri) => '<tr>' + row.map((c, ci) => {
+        const o = other?.[ri]?.[ci];
+        const hd = !c.sym && (firstSym < 0 || ri < firstSym);
+        // header labels are compared like the verdict does: a label-only difference (e.g. "Reel 1" vs "REEL 1") is a warning (yellow), not red
+        const same = o && o.sym === c.sym && o.text === c.text, labelOnly = hd && o && !o.sym && o.text.toLowerCase() === c.text.toLowerCase();
+        const cls = [same ? '' : labelOnly ? 'hdw' : 'diff', hd ? 'hd' : ''].join(' ');
+        const m = /^sym_?(\d+)/.exec(c.sym), label = m ? `${m[1]}·${ID2L[+m[1]] ?? '?'}` : c.sym;
+        const pic = c.sym ? `<img src="${imgRel}/${esc(c.sym)}.png" title="${esc(c.sym)}${m ? ` (${ID2L[+m[1]] ?? '?'})` : ''}" onerror="this.replaceWith('${esc(c.sym)}')">` : '';
+        return `<td class="${cls}"${c.span > 1 ? ` colspan="${c.span}"` : ''}>${pic}${c.text ? `<div>${esc(c.text)}</div>` : c.sym ? `<div class="muted">${esc(label)}</div>` : ''}</td>`;
+      }).join('') + '</tr>').join('') + '</table>';
+    };
+    const show = (F, O, k) => (F.layouts ? (F.layouts[k] ? layout(F.layouts[k], O.layouts?.[k]) : '<p class="ko">missing</p>') : cells(F.grids[k], O.grids[k]));
+    for (let k = 0; k < n; k++) h += `<h3>Table ${k + 1}</h3><div class="pair"><div><b>online</b>${show(onlineF, localF, k)}</div><div><b>local</b>${show(localF, onlineF, k)}</div></div>`;
   }
 
   // Portugal string

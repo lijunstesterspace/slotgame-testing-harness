@@ -3,6 +3,7 @@
 > Status: **P0 in progress** (2026-11-30). Done on branch `feat/pcpv-engine`: tool v1.7 + v1.8 are on the tool's `main` (`147fc52`, tags `v1.7.0` / `v1.8.0`); `engines/pcpv/` imported with `git subtree` (history kept, `app/` + `package.json`), lockfile, `setup-runtime.ps1`, `server/infra/pcpv_runtime.py` (isolated `PLAYWRIGHT_BROWSERS_PATH`). `preview.mjs` run from `engines/pcpv` gives output identical to the tool; the imported scripts have no non-English text; every script has `--ndjson` output (text output unchanged). Still open in P0: headless / cwd-independent check of every script, the 248-transaction regression.
 > Source tool: `playcheck-portugal-verification-tool-web` (branch `auto-download-playcheck`, commit `b7ef49d`, v1.7; last tag `v1.6.0` = `d5ad68f`).
 > Harness baseline: `main` at `d814b18` (app 1.2.2).
+> P1 backend landed on `feat/pcpv-engine` (app 1.3.0): `pcpv_*` Plugins (7, incl. the `pcpv_run` orchestrator), scenario `pc_portugal_outcome`, pipeline `pc-portugal-outcome-pipeline`, `NodeStepRunner` (Stop = process-tree kill), live progress over SSE, `secrets.py`. Still open in P1: the form panel, PyInstaller bundling of `engines/pcpv`, execution-param redaction, the live smoke + 248 regression through the harness.
 > When a phase lands, update `Slot Game Testing Harness Design Doc.md` in the same PR (see `CLAUDE.md`) and mark the phase done here.
 
 ## 1. Goal

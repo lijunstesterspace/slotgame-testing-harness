@@ -75,6 +75,19 @@ export const SCENARIOS: TestScenario[] = [
     requiredPlugins: ["playcheck_verifier"],
     icon: "search",
   },
+  {
+    // The standalone PlayCheck & Portugal verification tool, run as a sidecar engine (engines/pcpv).
+    // Keywords are deliberately multi-word so plain "playcheck" / "portugal" keep routing to the scenarios above.
+    id: "pc_portugal_outcome",
+    label: "PlayCheck & Portugal Outcome Verification",
+    description: "Upload each .testdata case to Axiom, auto-play it, export the PlayCheck session and verify every transaction: local PlayCheck render + Portugal plugin vs the online reports, cheat hits and expected results",
+    keywords: ["playcheck & portugal", "playcheck and portugal", "portugal outcome", "outcome verification", "pcpv", "playcheck portugal outcome", "葡萄牙结果验证", "playcheck 和葡萄牙"],
+    agentFile: "",
+    skills: [],
+    pipelineId: "pc-portugal-outcome-pipeline",
+    requiredPlugins: ["pcpv_fetch_package", "pcpv_preview", "pcpv_upload", "pcpv_play", "pcpv_export", "pcpv_verify", "pcpv_run"],
+    icon: "shield",
+  },
 ];
 
 // ── Agent content map (scenarioId → raw markdown) ─────────────────────

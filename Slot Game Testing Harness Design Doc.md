@@ -4,6 +4,17 @@
 
 > **Synced with code at**: `4b02a9a` (2026-11-16, release 1.2.2). Every feature commit should update this document in the same PR; doc-only catch-up revisions go on the `docs/design-doc-sync` branch (see `CLAUDE.md`).
 
+> **Revision note (2026-11-30, PlayCheck & Portugal Outcome Verification — new Plugins / scenario / pipeline — app version 1.3.0)**
+>
+> - New Plugin module `server/tools/impl/playcheck_portugal_verifier.py` (Plugin version 0.1.0) with **7 Plugins** that run the PCPV engine (`engines/pcpv`, Node) as child processes with `--ndjson`: step Plugins `pcpv_fetch_package`, `pcpv_preview`, `pcpv_upload` (one case per upload), `pcpv_play`, `pcpv_export`, `pcpv_verify`, and the orchestrator `pcpv_run` (import → per case: upload → play → export → verify, in **one** tool call). Plugin count **16 → 23** (2.2, 6, 9.2).
+> - New scenario `pc_portugal_outcome` ("PlayCheck & Portugal Outcome Verification", `icon: "shield"`) and pipeline `pc-portugal-outcome-pipeline` (fetch_package → package_check → run); scenario / pipeline counts **5 → 6** (10.2). The three registries (`intentRouter.ts`, `pipelineRegistry.ts`, `SCENARIO_PLUGINS`) are now checked against each other and against the registered Plugins by `tests/test_scenario_registry_consistency.py`.
+> - Why one orchestrator call: the server consumes an uploaded testdata's FreeSpin rows in a cycle, so each case must be uploaded and played before the next (several cases in one upload give free spins other cases' seeds), and `SerialExecutionQueue` holds its lock per tool call — `pcpv_run` therefore keeps the lock for the whole run. The step Plugins are for single steps (re-export, re-verify, offline verify, package check), not pipeline stages.
+> - New `server/infra/node_step_runner.py` — `NodeStepRunner`, a port of the tool's `runNode` / `killTree`: parses each step's ndjson events, and its `cancel()` (registered with `server.infra.cancellation`) ends the running step's **whole process tree** — node, the Chromium it launched and the video ffmpeg — via `taskkill /pid <pid> /T /F` by full path on Windows (POSIX: process-group kill); a step that would start after Stop does not start. `keep_awake()` blocks Windows sleep while a run plays. This closes the M3-type gap for this scenario (Stop that did not stop the backend's browser).
+> - New `server/infra/progress.py`: `SerialExecutionQueue.submit` binds a progress sink for the call (`on_progress`, default `on_event`); `POST /api/tools/execute` now binds one that publishes to the SSE hub, so a long synchronous pipeline step can be followed on `GET /api/executions/stream/{id}` while it runs (12.2 / 12.3).
+> - New `server/infra/secrets.py`: TestDataPlugin.js lookup in the tool's order (param `key_file` → `PCPV_KEY_FILE` → `%APPDATA%\PlayCheck-Portugal-Verification-Tool\TestDataPlugin.js` → `engines/pcpv/keys/`); only the path travels through params and records, the engine reads the token itself.
+> - Frontend: scenario + pipeline registered; `App.tsx` gets task / test-plan entries and an **interim** parameter path (`key = value` lines in the input box; game URL also from the URL field, testdata folder from the folder picker) that also wires Stop to the cancel route. The planned form panel is not implemented (13 #15).
+> - New test files `tests/test_node_step_runner.py`, `tests/test_progress.py`, `tests/test_playcheck_portugal_verifier.py` (pcpv_run end to end against a fake node engine: one upload per case, short play, FAIL verdict, Stop), `tests/test_scenario_registry_consistency.py` (160 tests total).
+
 > **Revision note (2026-11-30, PCPV engine `--ndjson` output — no app version change)**
 >
 > Still groundwork: no Plugin calls the engine yet (planned / not implemented: the `pcpv_*` Plugins, phase P1).
@@ -191,6 +202,7 @@ Pure-code tools, implemented in Python as `server/tools/impl/*_tool.py`, all sub
 | EasyHelp Checking | `html_to_text_converter`, `diff_comparator` (with keyword highlighting and Excel output), `helpfile_report` (deterministic `helpfile_report.html` / `.json`, no AI), `helpfile_analyzer` (optional; calls local Ollama server-side to analyze that report) |
 | Portugal Plugin | `portugal_plugin_symbol_map`, `portugal_plugin_fetcher` (Selenium → Game History → PlayCheck to fetch the outcome), `portugal_plugin_parser`, `portugal_plugin_reporter` (TXT/JSON/HTML reports) |
 | PlayCheck Verification | `playcheck_verifier` (Playwright: launch → cheats → spin → open PlayCheck in the same session → compare reel grids + financials; PASS / FAIL / REVIEW report) |
+| PlayCheck & Portugal Outcome Verification | `pcpv_run` (orchestrator: per case upload → play, then export → verify, one tool call), and the step Plugins `pcpv_fetch_package`, `pcpv_preview`, `pcpv_upload`, `pcpv_play`, `pcpv_export`, `pcpv_verify` — all run the PCPV engine (`engines/pcpv`, Node child processes via `NodeStepRunner`, `--ndjson`); PASS / FAIL verdict + HTML report |
 
 > Note: the originally planned "Google Sheet Reader Plugin (spreadsheet API connection, raw-data fetching)" is **not implemented**. TestData generation currently takes its data from sheet rows the user **pastes** into the input box, or a local text/CSV file attached via "+" (read in the browser and folded into the input box); a Google Sheet URL in the input box is only used for scenario/URL-type validation and is never fetched.
 
@@ -211,6 +223,7 @@ The actual fixed flow per scenario:
 | Portugal Plugin Verification | ExecutionEngine | `portugal_plugin_symbol_map` → `portugal_plugin_fetcher` (pass-through in paste mode) → `portugal_plugin_parser` → `portugal_plugin_reporter` |
 | TestData Verification | `verificationEngine.ts` directly (**not** ExecutionEngine) | One selected verifier Plugin (async execution + live SSE progress) → AI diagnosis when there are failed cases (falls back to `log_diagnoser` on failure) |
 | PlayCheck Verification | ExecutionEngine | `playcheck_verifier` (single stage: launch → cheats → spin → open PlayCheck → compare reel grids + financials; `FAIL` / `REVIEW` are results, not pipeline failures) |
+| PlayCheck & Portugal Outcome Verification | ExecutionEngine | `pcpv_fetch_package` (pass-through without a gametechnology.io URL) → `pcpv_preview` (package check) → `pcpv_run` (per case upload → play, export, verify; progress over SSE while it runs; `FAIL` is a result) |
 
 Every process step, execution order, and exception fallback is code-hardened; the AI only takes on lightweight semantic work.
 
@@ -328,7 +341,7 @@ slotgame-testing-harness/
 ├── src/                       # Frontend: React + Vite + Tailwind
 │   ├── harness/               # Harness orchestration kernel (TypeScript)
 │   │   ├── intentRouter.ts        # scenario registry + keyword routing + scenario context assembly
-│   │   ├── pipelineRegistry.ts    # declarative definitions of the 5 pipelines
+│   │   ├── pipelineRegistry.ts    # declarative definitions of the 6 pipelines
 │   │   ├── executionEngine.ts     # execution engine (serial stages, retry, abort)
 │   │   ├── plannerAgent.ts        # narrowed semantic helper (clarify / summarizeStepResult)
 │   │   ├── plannerProvider.ts     # LLM Provider adapter
@@ -349,10 +362,12 @@ slotgame-testing-harness/
 │   ├── api/                   # tools_router / executions_router / records_router
 │   ├── services/execution_queue.py  # serial execution queue
 │   ├── infra/                 # storage (SQLite) / security / cancellation / process_runner / logger /
-│   │                          #   pcpv_runtime (engines/pcpv paths, install check, isolated child env)
+│   │                          #   pcpv_runtime (engines/pcpv paths, install check, isolated child env) /
+│   │                          #   node_step_runner (engine steps as child processes, Stop = process-tree kill) /
+│   │                          #   progress (live progress from a running tool -> SSE) / secrets (TestDataPlugin.js lookup)
 │   ├── game_session/          # Playwright game-session layer used by testdata_verifier_harness / _local
 │   │                          #   (launcher / session / protocol / capture / env, plus a smoke script)
-│   └── tools/                 # base.py (ToolPlugin / ToolRegistry) + impl/ (16 Plugins, plus shared helpers:
+│   └── tools/                 # base.py (ToolPlugin / ToolRegistry) + impl/ (23 Plugins, plus shared helpers:
 │                              #   testdata_verify_common.py, selenium_page_drivers.py, symbol_profiles.py)
 ├── tests/                     # pytest: game_session protocol (with recorded fixtures), account assignment,
 │                              #   the local-link verifier, and .testdata parsing/judging across games
@@ -413,7 +428,7 @@ This chapter explains: **how to add plugins, Agent skills, test pipelines, and b
 
 ### 9.2 Plugin Expansion (the core expansion method)
 
-16 Plugins have landed so far (see 2.2). SLOT-specific plugin directions for the future:
+23 Plugins have landed so far (see 2.2). SLOT-specific plugin directions for the future:
 
 - **SLOT numeric-validation plugin**: multiplier validation, probability validation, compliance checks on random-value distributions;
 - **Level/storyline test plugin**: batch generation and validity verification of multi-scenario storyline data;
@@ -515,6 +530,7 @@ The 5 registered scenarios:
 | `easyhelp_checking` | EasyHelp Checking | `helpfile-conversion-pipeline` | html_to_text_converter, diff_comparator, helpfile_report, helpfile_analyzer |
 | `portugal_plugin` | Portugal Plugin Verification | `portugal-plugin-verify-pipeline` | portugal_plugin_symbol_map, portugal_plugin_fetcher, portugal_plugin_parser, portugal_plugin_reporter |
 | `playcheck_verification` | PlayCheck Verification | `playcheck-verify-pipeline` | playcheck_verifier |
+| `pc_portugal_outcome` | PlayCheck & Portugal Outcome Verification | `pc-portugal-outcome-pipeline` | pcpv_fetch_package, pcpv_preview, pcpv_upload, pcpv_play, pcpv_export, pcpv_verify, pcpv_run |
 
 **Routing strategy** (no AI dependency):
 
@@ -563,6 +579,7 @@ The 5 current pipelines (the `PIPELINES` array):
 | `helpfile-conversion-pipeline` | convert (html_to_text_converter, 1 retry) → compare (diff_comparator) → report (helpfile_report, deterministic HTML/JSON) → analyze (helpfile_analyzer, **optional**, reads the report's JSON) |
 | `portugal-plugin-verify-pipeline` | resolve_symbol_map → fetch_portugal_plugin → parse_portugal_plugin → report_portugal_plugin (no retries) |
 | `playcheck-verify-pipeline` | verify_playcheck (playcheck_verifier, no retry) — single stage; a `FAIL` / `REVIEW` verdict still completes the pipeline (the tool returns `success=True` and the verdict travels in `content.verdict`) |
+| `pc-portugal-outcome-pipeline` | fetch_package (pcpv_fetch_package, pass-through without a page URL) → package_check (pcpv_preview) → run (pcpv_run: per case upload → play, then export → verify, in one call so the queue lock is held for the whole run) — no retries; a `FAIL` verdict completes the pipeline |
 
 `buildParams` is the key to "the AI does not decide parameters": e.g. the generate step takes `stepResults.parse.records`, and the Portugal parse step uses the `symbol_map` resolved in stage 0 directly. A step without `buildParams` falls back to passing `extraParams` through unchanged.
 
@@ -591,7 +608,7 @@ Execution engine (code-controlled, no AI involvement):
 
 - Step states: `pending / running / retrying / success / failed` (the type also has `skipped`, currently unused); pipeline states: `running / completed / failed / aborted` (the type also has `idle / paused`, currently unused);
 - `EngineCallbacks` (onStepChange / onStepComplete / onStepFail / onStatusChange / onLog) mirror progress into the task list and the execution console;
-- **Stop**: the frontend AbortController stops further steps; for a browser-driven Plugin still running on the backend (`portugal_plugin_fetcher`, `testdata_verifier_harness`, `testdata_verifier_local`), the frontend also calls `POST /api/executions/{id}/cancel`, and the backend cancellation registry runs the Plugin's registered callback — `portugal_plugin_fetcher` force-closes its Selenium WebDriver, `testdata_verifier_harness` / `testdata_verifier_local` set a cancel event that its Playwright session stops on.
+- **Stop**: the frontend AbortController stops further steps; for a browser-driven Plugin still running on the backend (`portugal_plugin_fetcher`, `testdata_verifier_harness`, `testdata_verifier_local`, the `pcpv_*` Plugins), the frontend also calls `POST /api/executions/{id}/cancel`, and the backend cancellation registry runs the Plugin's registered callback — `portugal_plugin_fetcher` force-closes its Selenium WebDriver, `testdata_verifier_harness` / `testdata_verifier_local` set a cancel event that its Playwright session stops on.
 
 **Where the AI sits in a pipeline run** (orchestrated by App.tsx, always outside the engine):
 
@@ -959,7 +976,7 @@ function selectModel(task: TestTask): "local" | "cloud" {
 | Route | Description |
 |---|---|
 | `GET /api/tools/list?scenario_id=` | Lists registered Plugins (optionally filtered by scenario via `SCENARIO_PLUGINS`), plus the function-calling schema |
-| `POST /api/tools/execute` | Runs one Plugin synchronously (used by ExecutionEngine) |
+| `POST /api/tools/execute` | Runs one Plugin synchronously (used by ExecutionEngine); while it runs, the Plugin's live progress (`server.infra.progress`) is published to the SSE hub under its `__execution_id` |
 | `POST /api/tools/execute-async` | Runs one Plugin in the background, with progress pushed over SSE (used by TestData Verification) |
 | `POST /api/tools/upload-testdata` | Uploads .testdata files and writes them to a real path |
 | `POST /api/tools/upload-folder` | Uploads help files (a folder or loose files), laid out as `subdir/index.html` |
@@ -981,7 +998,9 @@ function selectModel(task: TestTask): "local" | "cloud" {
 - `ToolResult`: `success / content / error / execution_ms / artifacts`;
 - `HarnessContext`: `execution_id / user_id / user_role / session_token / work_dir`; each call's working directory is `server/data/runs/{execution_id}/{tool_name}/`;
 - `SerialExecutionQueue`: runs **serially** under a per-user asyncio lock so multiple browser sessions (Selenium or Playwright) don't collide (the interface leaves room to swap in a parallel queue);
-- `cancellation`: browser-driven Plugins register a cancel callback, which the cancel endpoint invokes — `portugal_plugin_fetcher` registers a WebDriver force-close, `testdata_verifier_harness` and `testdata_verifier_local` register a cancel event their Playwright session checks.
+- `progress`: while a call runs, `SerialExecutionQueue.submit` binds a sink for its execution (`on_progress`, default `on_event`); a Plugin calls `await progress.emit(ctx.execution_id, progress.event(...))` to push `harness_event` items to `GET /api/executions/stream/{id}` mid-run (the `pcpv_*` Plugins forward every engine event this way). Without a sink emit is a no-op;
+- `NodeStepRunner` (`server/infra/node_step_runner.py`): the `pcpv_*` Plugins start each engine step as `node engines/pcpv/app/<step>.mjs … --ndjson` with the isolated env of `pcpv_runtime.engine_env()`; exit codes 0 / 1 / 2 = ran / runtime error / bad input;
+- `cancellation`: browser-driven Plugins register a cancel callback, which the cancel endpoint invokes — the `pcpv_*` Plugins register `NodeStepRunner.cancel`, which ends the running step's whole process tree (`taskkill /T /F`; POSIX process group) and keeps later steps from starting; `portugal_plugin_fetcher` registers a WebDriver force-close, `testdata_verifier_harness` and `testdata_verifier_local` register a cancel event their Playwright session checks.
 
 ### 12.4 Data Storage
 
@@ -1016,3 +1035,4 @@ The following inconsistencies — within the code, or between the code and the p
 | 12 | `testdata_verifier_harness` accepts a direct game launch URL, where Product Id / Client Id are not needed (both are optional on the backend), but `verificationEngine.ts` always requires both and its error text asks for a "Titan Harness launcher page URL" | The direct-URL mode is harder to use from the UI than the Plugin allows | Addressed for local links: the "Local link (all files)" method runs `testdata_verifier_local`, which takes the direct URL alone (no Product Id / Client Id, env optional) and uploads + plays each file in turn as the link's account |
 | 13 | A feature round written as its own `<Spin stage="FreeSpin">` record (TGPF, WG3) is judged against the `<TestData>` echoes of the play its BaseGame trigger started; which response (if any) echoes such a record has not been confirmed on a live run — the one game confirmed so far only echoes the triggering `<Spin>` itself | Such records may be reported `SEED_NOT_ECHOED` (failed, with whether the feature stage was played) even when the game used the seed | Open — confirm on a live run |
 | 14 | `playcheck_verifier` (new 2026-11-16): the cheat-application path (`setCheat` / URL hash) and the PlayCheck GameDetail DOM selector (`playcheck._PC_GAME_DETAIL_JS`) are best-effort heuristics, self-described as UNVERIFIED and not yet confirmed on a live run | When the selector misses, the reel grid comes back empty and is reported as a `no_grid` finding (`REVIEW`) — never a silent pass (the reel compare now also `FAIL`s on a dimension mismatch and `REVIEW`s on an unmapped icon) | Open — confirm on a live run |
+| 15 | `pc_portugal_outcome` (new 2026-11-30): the frontend has no form panel yet; parameters come from `key = value` lines in the input box (interim). The Windows process-tree kill (`taskkill /T /F`), `keep_awake`, and the upload / play / export / online-verify steps through the harness have not been run on a live GTP yet (unit tests use a fake engine; the package check ran against a real package). Report pages link the PlayCheck package's images by relative path outside the run folder, which `GET /api/executions/runs/...` does not serve | The scenario is usable for backend testing; images may be missing in a report opened through the harness | Open |

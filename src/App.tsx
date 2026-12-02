@@ -48,6 +48,11 @@ const STAGE1_TASKS: Record<string, TaskItem[]> = {
     { id: 't1-3', stage: 1, title: 'Parse Portugal Plugin Output', description: 'Split spins, map symbols and total the win amount', status: 'pending' },
     { id: 't1-4', stage: 1, title: 'Consistency Check & Report', description: 'Flag symbol/row/parameter mismatches and write TXT/JSON/HTML reports', status: 'pending' },
   ],
+  pc_portugal_outcome: [
+    { id: 't1-1', stage: 1, title: 'Fetch PlayCheck Package', description: 'Optional: newest PlayCheck build from gametechnology.io', status: 'pending' },
+    { id: 't1-2', stage: 1, title: 'Package Check', description: 'Templates, Portugal alphabet and issues of the PlayCheck package', status: 'pending' },
+    { id: 't1-3', stage: 1, title: 'Upload, Play, Export & Verify', description: 'Per case: upload + auto-play; export the PlayCheck session; verify every transaction', status: 'pending' },
+  ],
   playcheck_verification: [
     { id: 't1-1', stage: 1, title: 'Launch Game & Apply Cheats', description: 'Open the game URL and apply the requested cheat codes', status: 'pending' },
     { id: 't1-2', stage: 1, title: 'Spin & Capture Reels', description: 'Spin and capture each transaction\'s reel symbols + financials', status: 'pending' },
@@ -85,6 +90,13 @@ const SCENARIO_TEST_ITEMS: Record<string, Array<{ id: string; name: string; desc
     { id: "plan-3", name: "Total Win Calculation", description: "Sum all MG win amounts (identical to ppvACCR1.0)", selected: true },
     { id: "plan-4", name: "Consistency Checks", description: "Flag unmapped symbols, row width and R/MV/MT/MG count mismatches", selected: true },
     { id: "plan-5", name: "PlayCheck Payout Check", description: "Fetched mode: sum(MG)/100 = PAYOUT, first MV/100 = WAGERED, and = game win", selected: true },
+  ],
+  pc_portugal_outcome: [
+    { id: "plan-1", name: "One Upload per Case", description: "Each .testdata case is uploaded on its own and played before the next (free spins keep their own seeds)", selected: true },
+    { id: "plan-2", name: "Cheat Hit & Seed Mapping", description: "Every transaction is mapped to its case round by seed; extra spins and rounds not played are reported", selected: true },
+    { id: "plan-3", name: "Expected Results", description: "NO_WIN, WIN_X, LINE_WIN, FS_TRIGGER, JACKPOT_*, … from the testdata comments", selected: true },
+    { id: "plan-4", name: "Local PlayCheck & Portugal Render", description: "The package's own templates and portugal_processor run locally on each Veyron transaction", selected: true },
+    { id: "plan-5", name: "Online Comparison", description: "Local render vs the live PlayCheck page and Portugal report (GetReportAsync)", selected: true },
   ],
   playcheck_verification: [
     { id: "plan-1", name: "Cheat Application", description: "Apply the requested cheat codes before spinning (game-specific API)", selected: true },
@@ -666,6 +678,21 @@ const Workbench: React.FC = () => {
         extraParams.harnessBrand = brandMatch ? brandMatch[2] : harnessBrand;
         // Stop must be able to kill the backend's Chrome, same as game_verification / portugal_plugin.
         verificationExecutionIdRef.current = executionId;
+      } else if (selectedScenarioId === "pc_portugal_outcome") {
+        // Interim until the form panel (docs/pcpv-integration-plan.md, P1): settings as `key = value` lines in
+        // the intent box (a value runs to the end of its line, so Windows paths with spaces work). The game URL
+        // also comes from the URL field and the testdata folder from the folder picker.
+        const kv = (key: string) =>
+          promptIntent.match(new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`, "im"))?.[1] ?? "";
+        extraParams.gameUrl = kv("gameUrl") || promptIntent.match(/https?:\/\/\S*gtp\d+\S*/i)?.[0] || sheetUrl.trim();
+        extraParams.packageDir = kv("packageDir");
+        extraParams.testdataDir = kv("testdataDir") || folderPath;
+        extraParams.gtPageUrl = kv("gtPageUrl");
+        extraParams.caseIds = kv("cases").split(",").map((s) => s.trim()).filter(Boolean);
+        extraParams.keyFile = kv("keyFile");
+        if (/^\s*online\s*=\s*(false|no|0)\s*$/im.test(promptIntent)) extraParams.online = false;
+        // Stop -> POST /api/executions/{id}/cancel -> pcpv_run ends the running step's node/Chromium/ffmpeg tree
+        verificationExecutionIdRef.current = executionId;
       }
 
       addLog({ type: "HARNESS_EVENT", content: `Running fixed pipeline "${pipeline.name}" (${pipeline.stages.length} stage(s))` });
@@ -857,7 +884,7 @@ const Workbench: React.FC = () => {
     } finally {
       setIsGenerating(false);
       abortControllerRef.current = null;
-      if (selectedScenarioId === "portugal_plugin") verificationExecutionIdRef.current = null;
+      if (selectedScenarioId === "portugal_plugin" || selectedScenarioId === "pc_portugal_outcome") verificationExecutionIdRef.current = null;
     }
   };
 

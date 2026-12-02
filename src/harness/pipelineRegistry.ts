@@ -348,14 +348,15 @@ export const PIPELINES: PipelineDef[] = [
 
   // ─── PlayCheck & Portugal Outcome Verification Pipeline ───
   // The engine (engines/pcpv) runs as Node child processes. pcpv_run does the whole run in ONE tool call
-  // (per case: upload -> play, then export -> verify) so it holds the execution queue lock throughout and
-  // one Stop ends the running step's node / Chromium / ffmpeg tree. The step tools pcpv_upload / _play /
-  // _export / _verify are for single steps (re-export, re-verify, offline verify), not stages here:
-  // separate stages would release the lock in between and could not upload one case at a time.
+  // (upload the selected cases -> play -> export -> verify) so it holds the execution queue lock throughout and
+  // one Stop ends the running step's node / Chromium / ffmpeg tree. upload_mode: all_at_once (default, one
+  // upload of all selected cases) or per_case (each case uploaded and played before the next). The step tools
+  // pcpv_upload / _play / _export / _verify are for single steps (re-export, re-verify, offline verify), not
+  // stages here: separate stages would release the lock in between.
   {
     id: "pc-portugal-outcome-pipeline",
     name: "PlayCheck & Portugal Outcome Verification",
-    description: "Fetch the newest PlayCheck package (optional) → package check → per case upload + play → export → verify",
+    description: "Fetch the newest PlayCheck package (optional) → package check → upload selected cases + play → export → verify",
     stages: [
       // Stage 0: newest package from gametechnology.io — pass-through when no page URL is given
       [
@@ -394,7 +395,7 @@ export const PIPELINES: PipelineDef[] = [
           id: "run",
           plugin: "pcpv_run",
           label: "Upload, Play, Export & Verify",
-          description: "Per case: upload its testdata and play its rounds; then export the PlayCheck session and verify every transaction",
+          description: "Upload the selected cases (one upload by default) and play their rounds; then export the PlayCheck session and verify every transaction",
           dependsOn: ["package_check"],
           retryOnFail: false,
           maxRetries: 0,
@@ -403,6 +404,8 @@ export const PIPELINES: PipelineDef[] = [
             package_dir: (stepResults.package_check as { package_dir?: string } | undefined)?.package_dir || extraParams.packageDir || "",
             testdata_dir: extraParams.testdataDir ?? "",
             case_ids: extraParams.caseIds ?? [],
+            // omitted when unset: the backend default is all_at_once
+            ...(extraParams.uploadMode ? { upload_mode: extraParams.uploadMode } : {}),
             // omitted when empty so the backend's key lookup applies (PCPV_KEY_FILE, the tool's imported key)
             ...(extraParams.keyFile ? { key_file: extraParams.keyFile } : {}),
             online: extraParams.online ?? true,

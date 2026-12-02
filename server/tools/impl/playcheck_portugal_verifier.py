@@ -8,17 +8,22 @@ See docs/pcpv-integration-plan.md and engines/pcpv/README.md.
 Step tools (each usable on its own, e.g. re-export / re-verify / offline verify / package check):
     pcpv_fetch_package  newest PlayCheck build package from gametechnology.io (skipped when no page URL is given)
     pcpv_preview        package check + local render of Veyron transactions (preview.mjs)
-    pcpv_upload         upload ONE case's testdata to Axiom (import_testdata.mjs + upload.mjs)
+    pcpv_upload         upload the selected cases (or all) as one testdata to Axiom (import_testdata.mjs + upload.mjs)
     pcpv_play           auto-play N rounds of the uploaded testdata (play.mjs)
     pcpv_export         download a PlayCheck session's Veyron transactions (export_session.mjs)
     pcpv_verify         verify exported transactions against the cases, offline + online (verify_session.mjs)
 Orchestrator (the scenario's main stage):
-    pcpv_run            import -> per case: upload -> play -> export -> verify, in ONE tool call, so the whole run
-                        holds the execution queue's lock and registers one cancel callback.
+    pcpv_run            import -> upload -> play -> export -> verify, in ONE tool call, so the whole run holds the
+                        execution queue's lock and registers one cancel callback.
 
-Why one upload per case: the server takes BaseGame entries in order and every free spin takes the NEXT FreeSpin
-entry, cycling over all FreeSpin rows of the uploaded file — with several cases in one upload, a case's free spins
-get another case's seeds (the tool's V96 full run; Design Doc ch. 13). Each .testdata is uploaded and played alone.
+Upload modes (pcpv_run ``upload_mode``):
+    all_at_once (default)  the selected cases (empty = all) go up as ONE testdata, then all their rounds are played
+                           in one go;
+    per_case               each case is uploaded and played before the next.
+The server takes BaseGame entries in order, but every free spin takes the NEXT FreeSpin entry, cycling over all
+FreeSpin rows of the uploaded file — so with several cases in one upload a case's free spins can get another case's
+seeds (seen on the tool's V96 full run). verify_session maps every transaction to its case round by seed and reports
+such a mismatch; rerun those cases with ``per_case`` when it happens.
 
 Result semantics (harness convention): a FAIL verdict is ``success=True`` with ``content.verdict`` and
 ``content.report_url``; ``success=False`` means the step could not run (bad input, runtime error, stopped).
@@ -131,6 +136,27 @@ def group_cases(rows: list[dict[str, str]]) -> list[tuple[str, list[dict[str, st
 
 def base_rounds(rows: list[dict[str, str]]) -> int:
     return sum(1 for r in rows if r.get("stage", "").lower().startswith("base"))
+
+
+UPLOAD_MODES = ("all_at_once", "per_case")
+
+
+def select_cases(groups: list[tuple[str, list[dict[str, str]]]], wanted: list[str]) -> tuple[list, list[str], str]:
+    """(selected groups in csv order, ids skipped because they have no BaseGame round, error).
+
+    ``wanted`` empty = every case. A case without a BaseGame round cannot be uploaded (a FreeSpin row must follow a
+    BaseGame row) and has nothing to play, so it is skipped rather than failing the run.
+    """
+    ids = [c for c, _ in groups]
+    unknown = [c for c in wanted if c not in ids]
+    if unknown:
+        return [], [], f"case_ids not found: {', '.join(unknown)}; cases: {', '.join(ids)}"
+    chosen = [g for g in groups if not wanted or g[0] in wanted]
+    selected = [g for g in chosen if base_rounds(g[1])]
+    skipped = [c for c, rs in chosen if not base_rounds(rs)]
+    if not selected:
+        return [], skipped, "no selected case has a BaseGame round"
+    return selected, skipped, ""
 
 
 def as_list(value: Any) -> list[str]:
@@ -366,12 +392,13 @@ class PcpvPreviewTool(_PcpvTool):
 
 class PcpvUploadTool(_PcpvTool):
     name = "pcpv_upload"
-    description = ("Upload ONE case's testdata to the Axiom GTP of the game URL (clears the account's previous testdata "
-                   "first). One case per upload: several cases in one file give free spins other cases' seeds.")
+    description = ("Upload the selected cases (empty = all) as ONE testdata to the Axiom GTP of the game URL (clears the "
+                   "account's previous testdata first); then play their base rounds with pcpv_play. With several "
+                   "cases a free spin can take another case's FreeSpin seed - verify reports it; upload that case alone then.")
     params = [
         P_GAME_URL(), P_PACKAGE(),
         _p("testdata_dir", desc="Folder with the .testdata files (one file = one case)", required=True),
-        _p("case_id", desc="The case (.testdata file name without extension); required when the folder has more than one"),
+        _p("case_ids", "array", "Cases to upload (file names without .testdata); empty = all"),
         P_KEY, P_RUN_DIR,
     ]
     timeout = T_IMPORT + T_UPLOAD
@@ -390,19 +417,17 @@ class PcpvUploadTool(_PcpvTool):
             imp, rows = await self.import_cases(runner, params["testdata_dir"], run_dir)
             if not imp.ok:
                 return self.failed(imp)
-            groups = dict(group_cases(rows))
-            cid = params.get("case_id") or (next(iter(groups)) if len(groups) == 1 else "")
-            if not cid:
-                return ToolResult(success=False, error=f"case_id is required: the folder has {len(groups)} cases ({', '.join(groups)})")
-            if cid not in groups:
-                return ToolResult(success=False, error=f"case_id {cid!r} not found; cases: {', '.join(groups)}")
-            case_csv = run_dir / "uploads" / f"{re.sub(r'[^A-Za-z0-9_.-]+', '_', cid)}.csv"
-            write_cases_csv(case_csv, groups[cid])
-            up = await runner.run("upload", pcpv_runtime.command("upload", case_csv, ndjson=True), timeout_sec=T_UPLOAD)
+            selected, skipped, problem = select_cases(group_cases(rows), as_list(params.get("case_ids")))
+            if problem:
+                return ToolResult(success=False, error=problem)
+            cases_csv = run_dir / "cases.csv"  # what pcpv_verify's cases_csv should be for this upload
+            write_cases_csv(cases_csv, [r for _, rs in selected for r in rs])
+            up = await runner.run("upload", pcpv_runtime.command("upload", cases_csv, ndjson=True), timeout_sec=T_UPLOAD)
         if not up.ok or up.result is None:
             return self.failed(up)
-        return ToolResult(success=True, content={**up.result, "case_id": cid, "base_rounds": base_rounds(groups[cid]),
-                                                 "cases_csv": str(case_csv), "run_dir": str(run_dir), "key_source": key.source})
+        return ToolResult(success=True, content={**up.result, "case_ids": [c for c, _ in selected], "skipped": skipped,
+                                                 "base_rounds": sum(base_rounds(rs) for _, rs in selected),
+                                                 "cases_csv": str(cases_csv), "run_dir": str(run_dir), "key_source": key.source})
 
 
 class PcpvPlayTool(_PcpvTool):
@@ -521,14 +546,19 @@ def verify_result(step: StepOutcome, extra: dict | None = None) -> ToolResult:
 
 class PcpvRunTool(_PcpvTool):
     name = "pcpv_run"
-    description = ("Full PlayCheck & Portugal outcome run in one call: import the testdata folder, then for each case "
-                   "upload its testdata and play its rounds (one upload per case), export the PlayCheck session and "
-                   "verify every transaction offline + online. Holds the execution queue for the whole run; Stop ends "
-                   "the running step's node / Chromium / ffmpeg process tree.")
+    description = ("Full PlayCheck & Portugal outcome run in one call: import the testdata folder, upload the selected "
+                   "cases (empty = all) - by default together in one upload, or one case at a time with "
+                   "upload_mode=per_case - play their rounds, export the PlayCheck session and verify every transaction "
+                   "offline + online. Holds the execution queue for the whole run; Stop ends the running step's "
+                   "node / Chromium / ffmpeg process tree.")
     params = [
         P_GAME_URL(), P_PACKAGE(),
         _p("testdata_dir", desc="Folder with the .testdata files (one file = one case)", required=True),
         _p("case_ids", "array", "Cases to run (file names without .testdata); empty = all"),
+        ToolParameter(name="upload_mode", type="string", default="all_at_once", enum=list(UPLOAD_MODES),
+                      description="all_at_once: the selected cases in ONE upload, then all their rounds are played; "
+                                  "per_case: each case uploaded and played before the next (use it when a free spin "
+                                  "took another case's seed)"),
         P_KEY, P_SHOT,
         _p("online", "boolean", "Compare with the live PlayCheck / Portugal report as well", default=True),
     ]
@@ -548,40 +578,50 @@ class PcpvRunTool(_PcpvTool):
             return await self._run(runner, params, ctx, run_dir)
 
     async def _run(self, runner: NodeStepRunner, params: dict, ctx: HarnessContext, run_dir: Path) -> ToolResult:
+        mode = params.get("upload_mode") or "all_at_once"
+        if mode not in UPLOAD_MODES:
+            return ToolResult(success=False, error=f"upload_mode must be one of {', '.join(UPLOAD_MODES)}")
         await self.say(ctx, f"Run folder: {run_dir}")
         imp, rows = await self.import_cases(runner, params["testdata_dir"], run_dir)
         if not imp.ok:
             return self.failed(imp)
-        groups = group_cases(rows)
-        wanted = as_list(params.get("case_ids"))
-        if wanted:
-            unknown = [c for c in wanted if c not in dict(groups)]
-            if unknown:
-                return ToolResult(success=False, error=f"case_ids not found: {', '.join(unknown)}; cases: {', '.join(c for c, _ in groups)}")
-            groups = [g for g in groups if g[0] in wanted]
-        groups = [g for g in groups if base_rounds(g[1])]
-        if not groups:
-            return ToolResult(success=False, error=f"no case with a BaseGame round in {params['testdata_dir']}")
+        groups, skipped, problem = select_cases(group_cases(rows), as_list(params.get("case_ids")))
+        if problem:
+            return ToolResult(success=False, error=problem + (f" in {params['testdata_dir']}" if "BaseGame" in problem else ""))
         cases_csv = run_dir / "cases.csv"
         write_cases_csv(cases_csv, [r for _, rs in groups for r in rs])
         planned = sum(base_rounds(rs) for _, rs in groups)
-        await self.say(ctx, f"Cases: {len(groups)} case(s), {planned} round(s) - each case is uploaded and played on its own")
+        if skipped:
+            await self.say(ctx, f"Skipped (no BaseGame round): {', '.join(skipped)}", "warning")
+        # one batch = one upload followed by playing its base rounds
+        if mode == "per_case":
+            batches = [(cid, [cid], rs) for cid, rs in groups]
+            await self.say(ctx, f"Cases: {len(groups)} case(s), {planned} round(s) - each case uploaded and played on its own")
+        else:
+            batches = [(f"{len(groups)} case(s)", [c for c, _ in groups], [r for _, rs in groups for r in rs])]
+            await self.say(ctx, f"Cases: {len(groups)} case(s), {planned} round(s) - one upload, then all rounds are played")
+            if len(groups) > 1 and any(not r.get("stage", "").lower().startswith("base") for _, rs in groups for r in rs):
+                await self.say(ctx, "Several cases with free spins in one upload: if verify shows a free spin with "
+                                    "another case's seed, rerun those cases with upload_mode=per_case", "warning")
 
-        state: dict[str, Any] = {"run_dir": str(run_dir), "cases_csv": str(cases_csv), "rounds_planned": planned,
-                                 "rounds_played": 0, "cases": [], "session_ids": [], "first_txn": None, "incomplete": None}
-        for k, (cid, rs) in enumerate(groups, start=1):
+        state: dict[str, Any] = {"run_dir": str(run_dir), "cases_csv": str(cases_csv), "upload_mode": mode,
+                                 "cases": [c for c, _ in groups], "skipped": skipped, "rounds_planned": planned,
+                                 "rounds_played": 0, "batches": [], "session_ids": [], "first_txn": None, "incomplete": None}
+        for k, (label, ids, rs) in enumerate(batches, start=1):
             n = base_rounds(rs)
-            case_csv = run_dir / "uploads" / f"case_{k:02d}.csv"
-            write_cases_csv(case_csv, rs)
-            await self.say(ctx, f"[{k}/{len(groups)}] {cid}: uploading testdata ({n} round(s))")
-            up = await runner.run("upload", pcpv_runtime.command("upload", case_csv, ndjson=True), timeout_sec=T_UPLOAD)
+            batch_csv = cases_csv if mode == "all_at_once" else run_dir / "uploads" / f"case_{k:02d}.csv"
+            if batch_csv != cases_csv:
+                write_cases_csv(batch_csv, rs)
+            tag = f"[{k}/{len(batches)}] {label}" if mode == "per_case" else label
+            await self.say(ctx, f"{tag}: uploading testdata ({n} round(s))")
+            up = await runner.run("upload", pcpv_runtime.command("upload", batch_csv, ndjson=True), timeout_sec=T_UPLOAD)
             if not up.ok:
                 if up.cancelled:
                     break
                 return self.failed(up, state)
-            await self.say(ctx, f"[{k}/{len(groups)}] {cid}: playing {n} round(s) - do not touch the game window")
+            await self.say(ctx, f"{tag}: playing {n} round(s) - do not touch the game window")
             pl = await runner.run("play", pcpv_runtime.command("play", n, ndjson=True), timeout_sec=n * ROUND_TIMEOUT_S + 300)
-            # a "resume" round finishes a pending round of an earlier session; from the 2nd case on it is this
+            # a "resume" round finishes a pending round of an earlier session; from the 2nd batch on it is this
             # run's own previous round (the tool counts it the same way)
             counted = [r for r in pl.rounds if r.get("label") != "resume" or k > 1]
             for r in pl.rounds:
@@ -591,13 +631,13 @@ class PcpvRunTool(_PcpvTool):
             if state["first_txn"] is None and counted and counted[0].get("txn"):
                 state["first_txn"] = int(counted[0]["txn"])
             state["rounds_played"] += len(counted)
-            state["cases"].append({"case_id": cid, "rounds": n, "played": len(counted),
-                                   "txns": [r.get("txn") for r in counted]})
+            state["batches"].append({"cases": ids, "rounds": n, "played": len(counted),
+                                     "txns": [r.get("txn") for r in counted]})
             if pl.cancelled:
                 break
             if len(counted) < n:
                 reason = (pl.error or {}).get("msg") or ("timed out" if pl.timed_out else "the game window was closed")
-                state["incomplete"] = f"{cid}: {len(counted)}/{n} round(s) played - {reason}"
+                state["incomplete"] = f"{label}: {len(counted)}/{n} round(s) played - {reason}"
                 await self.say(ctx, f"Stopping the play phase: {state['incomplete']}; exporting and verifying what was played", "warning")
                 break
 

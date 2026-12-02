@@ -51,7 +51,7 @@ const STAGE1_TASKS: Record<string, TaskItem[]> = {
   pc_portugal_outcome: [
     { id: 't1-1', stage: 1, title: 'Fetch PlayCheck Package', description: 'Optional: newest PlayCheck build from gametechnology.io', status: 'pending' },
     { id: 't1-2', stage: 1, title: 'Package Check', description: 'Templates, Portugal alphabet and issues of the PlayCheck package', status: 'pending' },
-    { id: 't1-3', stage: 1, title: 'Upload, Play, Export & Verify', description: 'Per case: upload + auto-play; export the PlayCheck session; verify every transaction', status: 'pending' },
+    { id: 't1-3', stage: 1, title: 'Upload, Play, Export & Verify', description: 'Upload the selected cases + auto-play; export the PlayCheck session; verify every transaction', status: 'pending' },
   ],
   playcheck_verification: [
     { id: 't1-1', stage: 1, title: 'Launch Game & Apply Cheats', description: 'Open the game URL and apply the requested cheat codes', status: 'pending' },
@@ -92,7 +92,7 @@ const SCENARIO_TEST_ITEMS: Record<string, Array<{ id: string; name: string; desc
     { id: "plan-5", name: "PlayCheck Payout Check", description: "Fetched mode: sum(MG)/100 = PAYOUT, first MV/100 = WAGERED, and = game win", selected: true },
   ],
   pc_portugal_outcome: [
-    { id: "plan-1", name: "One Upload per Case", description: "Each .testdata case is uploaded on its own and played before the next (free spins keep their own seeds)", selected: true },
+    { id: "plan-1", name: "Upload Selected Cases", description: "The selected .testdata cases (cases = …; default all) go up in one upload and are played in one go; uploadMode = per_case uploads and plays one case at a time", selected: true },
     { id: "plan-2", name: "Cheat Hit & Seed Mapping", description: "Every transaction is mapped to its case round by seed; extra spins and rounds not played are reported", selected: true },
     { id: "plan-3", name: "Expected Results", description: "NO_WIN, WIN_X, LINE_WIN, FS_TRIGGER, JACKPOT_*, … from the testdata comments", selected: true },
     { id: "plan-4", name: "Local PlayCheck & Portugal Render", description: "The package's own templates and portugal_processor run locally on each Veyron transaction", selected: true },
@@ -689,6 +689,8 @@ const Workbench: React.FC = () => {
         extraParams.testdataDir = kv("testdataDir") || folderPath;
         extraParams.gtPageUrl = kv("gtPageUrl");
         extraParams.caseIds = kv("cases").split(",").map((s) => s.trim()).filter(Boolean);
+        const uploadMode = kv("uploadMode").toLowerCase();
+        if (uploadMode === "per_case" || uploadMode === "all_at_once") extraParams.uploadMode = uploadMode;
         extraParams.keyFile = kv("keyFile");
         if (/^\s*online\s*=\s*(false|no|0)\s*$/im.test(promptIntent)) extraParams.online = false;
         // Stop -> POST /api/executions/{id}/cancel -> pcpv_run ends the running step's node/Chromium/ffmpeg tree

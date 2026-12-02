@@ -4,6 +4,13 @@
 
 > **Synced with code at**: `4b02a9a` (2026-11-16, release 1.2.2). Every feature commit should update this document in the same PR; doc-only catch-up revisions go on the `docs/design-doc-sync` branch (see `CLAUDE.md`).
 
+> **Revision note (2026-12-02, PCPV upload mode — still app version 1.3.0, unreleased)**
+>
+> - `pcpv_run` uploads the selected cases (`case_ids`, empty = all) **together in one upload** and then plays all their base rounds in one go; new param `upload_mode` = `all_at_once` (default) / `per_case` (each case uploaded and played before the next, the previous behaviour). Several cases with free spins in one upload get a warning in the progress stream: the server cycles over the uploaded FreeSpin rows, so a free spin can take another case's seed; `verify_session` maps every transaction to its case round by seed and reports it, and those cases can be rerun with `per_case`. Cases without a BaseGame round are skipped (listed in `content.skipped`). Result content: `cases`, `skipped`, `upload_mode`, `batches` (one entry per upload: cases, rounds, played, txns).
+> - `pcpv_upload`: `case_id` (one case) → `case_ids` (several, empty = all) in one upload; it writes the run's `cases.csv` for `pcpv_verify`. (1.3.0 is not released, so this is not a breaking change; Plugin version stays 0.1.0.)
+> - Frontend: pipeline passes `upload_mode` when set; the interim `key = value` input accepts `uploadMode = per_case`; scenario / pipeline / test-plan texts updated.
+> - Tests: default one-upload run, `per_case` run, selection, short play in both modes, `select_cases` (163 tests total).
+
 > **Revision note (2026-11-30, PlayCheck & Portugal Outcome Verification — new Plugins / scenario / pipeline — app version 1.3.0)**
 >
 > - New Plugin module `server/tools/impl/playcheck_portugal_verifier.py` (Plugin version 0.1.0) with **7 Plugins** that run the PCPV engine (`engines/pcpv`, Node) as child processes with `--ndjson`: step Plugins `pcpv_fetch_package`, `pcpv_preview`, `pcpv_upload` (one case per upload), `pcpv_play`, `pcpv_export`, `pcpv_verify`, and the orchestrator `pcpv_run` (import → per case: upload → play → export → verify, in **one** tool call). Plugin count **16 → 23** (2.2, 6, 9.2).
@@ -202,7 +209,7 @@ Pure-code tools, implemented in Python as `server/tools/impl/*_tool.py`, all sub
 | EasyHelp Checking | `html_to_text_converter`, `diff_comparator` (with keyword highlighting and Excel output), `helpfile_report` (deterministic `helpfile_report.html` / `.json`, no AI), `helpfile_analyzer` (optional; calls local Ollama server-side to analyze that report) |
 | Portugal Plugin | `portugal_plugin_symbol_map`, `portugal_plugin_fetcher` (Selenium → Game History → PlayCheck to fetch the outcome), `portugal_plugin_parser`, `portugal_plugin_reporter` (TXT/JSON/HTML reports) |
 | PlayCheck Verification | `playcheck_verifier` (Playwright: launch → cheats → spin → open PlayCheck in the same session → compare reel grids + financials; PASS / FAIL / REVIEW report) |
-| PlayCheck & Portugal Outcome Verification | `pcpv_run` (orchestrator: per case upload → play, then export → verify, one tool call), and the step Plugins `pcpv_fetch_package`, `pcpv_preview`, `pcpv_upload`, `pcpv_play`, `pcpv_export`, `pcpv_verify` — all run the PCPV engine (`engines/pcpv`, Node child processes via `NodeStepRunner`, `--ndjson`); PASS / FAIL verdict + HTML report |
+| PlayCheck & Portugal Outcome Verification | `pcpv_run` (orchestrator: upload the selected cases → play → export → verify, one tool call; `upload_mode` = `all_at_once` (default, one upload) / `per_case`), and the step Plugins `pcpv_fetch_package`, `pcpv_preview`, `pcpv_upload`, `pcpv_play`, `pcpv_export`, `pcpv_verify` — all run the PCPV engine (`engines/pcpv`, Node child processes via `NodeStepRunner`, `--ndjson`); PASS / FAIL verdict + HTML report |
 
 > Note: the originally planned "Google Sheet Reader Plugin (spreadsheet API connection, raw-data fetching)" is **not implemented**. TestData generation currently takes its data from sheet rows the user **pastes** into the input box, or a local text/CSV file attached via "+" (read in the browser and folded into the input box); a Google Sheet URL in the input box is only used for scenario/URL-type validation and is never fetched.
 
@@ -223,7 +230,7 @@ The actual fixed flow per scenario:
 | Portugal Plugin Verification | ExecutionEngine | `portugal_plugin_symbol_map` → `portugal_plugin_fetcher` (pass-through in paste mode) → `portugal_plugin_parser` → `portugal_plugin_reporter` |
 | TestData Verification | `verificationEngine.ts` directly (**not** ExecutionEngine) | One selected verifier Plugin (async execution + live SSE progress) → AI diagnosis when there are failed cases (falls back to `log_diagnoser` on failure) |
 | PlayCheck Verification | ExecutionEngine | `playcheck_verifier` (single stage: launch → cheats → spin → open PlayCheck → compare reel grids + financials; `FAIL` / `REVIEW` are results, not pipeline failures) |
-| PlayCheck & Portugal Outcome Verification | ExecutionEngine | `pcpv_fetch_package` (pass-through without a gametechnology.io URL) → `pcpv_preview` (package check) → `pcpv_run` (per case upload → play, export, verify; progress over SSE while it runs; `FAIL` is a result) |
+| PlayCheck & Portugal Outcome Verification | ExecutionEngine | `pcpv_fetch_package` (pass-through without a gametechnology.io URL) → `pcpv_preview` (package check) → `pcpv_run` (upload the selected cases → play → export → verify; one upload by default, `per_case` optional; progress over SSE while it runs; `FAIL` is a result) |
 
 Every process step, execution order, and exception fallback is code-hardened; the AI only takes on lightweight semantic work.
 
@@ -579,7 +586,7 @@ The 5 current pipelines (the `PIPELINES` array):
 | `helpfile-conversion-pipeline` | convert (html_to_text_converter, 1 retry) → compare (diff_comparator) → report (helpfile_report, deterministic HTML/JSON) → analyze (helpfile_analyzer, **optional**, reads the report's JSON) |
 | `portugal-plugin-verify-pipeline` | resolve_symbol_map → fetch_portugal_plugin → parse_portugal_plugin → report_portugal_plugin (no retries) |
 | `playcheck-verify-pipeline` | verify_playcheck (playcheck_verifier, no retry) — single stage; a `FAIL` / `REVIEW` verdict still completes the pipeline (the tool returns `success=True` and the verdict travels in `content.verdict`) |
-| `pc-portugal-outcome-pipeline` | fetch_package (pcpv_fetch_package, pass-through without a page URL) → package_check (pcpv_preview) → run (pcpv_run: per case upload → play, then export → verify, in one call so the queue lock is held for the whole run) — no retries; a `FAIL` verdict completes the pipeline |
+| `pc-portugal-outcome-pipeline` | fetch_package (pcpv_fetch_package, pass-through without a page URL) → package_check (pcpv_preview) → run (pcpv_run: upload the selected cases (one upload by default, `upload_mode=per_case` optional) → play → export → verify, in one call so the queue lock is held for the whole run) — no retries; a `FAIL` verdict completes the pipeline |
 
 `buildParams` is the key to "the AI does not decide parameters": e.g. the generate step takes `stepResults.parse.records`, and the Portugal parse step uses the `symbol_map` resolved in stage 0 directly. A step without `buildParams` falls back to passing `extraParams` through unchanged.
 

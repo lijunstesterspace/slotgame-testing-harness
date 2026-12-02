@@ -2,7 +2,8 @@
 
 The fake engine is a set of small node scripts with the real scripts' CLI and --ndjson events. They log every call
 (step, argv, the cases each upload got, PLAYWRIGHT_BROWSERS_PATH) so the tests can check what pcpv_run does:
-one upload per case followed by its play, then one export and one verify - and Stop ending it.
+by default one upload of the selected cases and one play of all their rounds (upload_mode=per_case: one upload +
+play per case), then one export and one verify - and Stop ending it.
 """
 import asyncio
 import json
@@ -207,49 +208,90 @@ def _run_tool(tool, params, ctx, events=None):
         progress.unbind(ctx.execution_id)
 
 
+def _seq(calls):
+    return [(c["step"], c.get("argv", [None])[0] if c["step"] == "play" else c.get("cases")) for c in calls]
+
+
 @needs_node
-def test_run_uploads_and_plays_one_case_at_a_time_then_exports_and_verifies(fake):
+def test_run_uploads_the_selected_cases_once_then_plays_exports_and_verifies(fake):
     events = []
     ctx = fake.ctx()
     res = _run_tool(pv.PcpvRunTool(), fake.params(), ctx, events)
     assert res.success, res.error
     calls = fake.calls()
-    seq = [(c["step"], c.get("argv", [None])[0] if c["step"] == "play" else c.get("cases")) for c in calls]
-    assert seq == [("import_testdata", None),
-                   ("upload", None), ("upload-cases", ["A"]), ("play", "2"),   # case A: 2 base rounds, its own upload
-                   ("upload", None), ("upload-cases", ["B"]), ("play", "1"),   # case B
-                   ("export_session", None), ("verify_session", None)]         # case C has no BaseGame round: skipped
+    assert _seq(calls) == [("import_testdata", None),
+                           ("upload", None), ("upload-cases", ["A", "B"]),  # ONE upload of all cases (C: no BaseGame row)
+                           ("play", "3"),                                    # all 3 base rounds in one go
+                           ("export_session", None), ("verify_session", None)]
     by_step = {c["step"]: c for c in calls if "argv" in c}
-    assert by_step["export_session"]["argv"] == ["S1", "--from", "1001"]
     run_dir = Path(ctx.work_dir)
+    assert by_step["upload"]["argv"] == [str(run_dir / "cases.csv")]
+    assert by_step["export_session"]["argv"] == ["S1", "--from", "1001"]
     assert by_step["verify_session"]["argv"] == [str(run_dir / "fixtures" / "S1"), "--cases", str(run_dir / "cases.csv"),
                                                  "--from", "1001", "--online", "S1"]
     assert all(c["browsers"] == str(fake.engine / "browsers") for c in calls if "argv" in c)  # isolated Playwright
     c = res.content
     assert (c["verdict"], c["pass"], c["fail"], c["rounds_planned"], c["rounds_played"], c["session_id"]) == ("PASS", 3, 0, 3, 3, "S1")
-    assert c["report_url"] == "/api/executions/runs/e1/pcpv_run/reports/session_1/index.html"
-    assert [x["case_id"] for x in c["cases"]] == ["A", "B"] and c["incomplete"] is None
+    assert (c["upload_mode"], c["cases"], c["skipped"]) == ("all_at_once", ["A", "B"], ["C"])
+    assert c["batches"] == [{"cases": ["A", "B"], "rounds": 3, "played": 3, "txns": ["1001", "1002", "1003"]}]
+    assert c["report_url"] == "/api/executions/runs/e1/pcpv_run/reports/session_1/index.html" and c["incomplete"] is None
     assert [r["case_id"] for r in pv.read_cases_csv(run_dir / "cases.csv")] == ["A", "A", "A", "B"]
     cfg = json.loads((run_dir / "config.json").read_text())
     assert cfg["gameUrl"] == GAME_URL and cfg["testDataPluginFile"] == str(fake.key_file) and "veyronToken" not in json.dumps(cfg)
     texts = [e["content"] for e in events]
-    assert any("[1/2] A: uploading testdata (2 round(s))" in t for t in texts)
+    assert "Skipped (no BaseGame round): C" in texts
+    assert "2 case(s): uploading testdata (3 round(s))" in texts
+    assert any(t.startswith("Several cases with free spins in one upload") for t in texts)  # case A has a FreeSpin row
     assert any(t.startswith("[verify] txn 1001 A r1: PASS") for t in texts)
     assert texts[-1].startswith("Done: 3 round(s) PASS, 0 FAIL")
 
 
 @needs_node
-def test_case_ids_select_and_unknown_case_is_rejected(fake):
-    res = _run_tool(pv.PcpvRunTool(), fake.params(case_ids=["B"]), fake.ctx())
-    assert res.success and [x["case_id"] for x in res.content["cases"]] == ["B"]
-    res = _run_tool(pv.PcpvRunTool(), fake.params(case_ids="B, Z"), fake.ctx("e2"))
-    assert not res.success and "case_ids not found: Z" in res.error
+def test_per_case_mode_uploads_and_plays_one_case_at_a_time(fake):
+    events = []
+    res = _run_tool(pv.PcpvRunTool(), fake.params(upload_mode="per_case"), fake.ctx(), events)
+    assert res.success, res.error
+    assert _seq(fake.calls()) == [("import_testdata", None),
+                                  ("upload", None), ("upload-cases", ["A"]), ("play", "2"),
+                                  ("upload", None), ("upload-cases", ["B"]), ("play", "1"),
+                                  ("export_session", None), ("verify_session", None)]
+    assert [b["cases"] for b in res.content["batches"]] == [["A"], ["B"]] and res.content["rounds_played"] == 3
+    texts = [e["content"] for e in events]
+    assert "[1/2] A: uploading testdata (2 round(s))" in texts
+    assert not any(t.startswith("Several cases with free spins") for t in texts)
 
 
 @needs_node
-def test_short_play_stops_playing_but_still_exports_and_verifies(fake, monkeypatch):
-    monkeypatch.setenv("FAKE_PLAY_SHORT_ON_CALL", "1")  # case A plays 1 of 2 rounds
+def test_selected_cases_go_up_together_and_unknown_case_is_rejected(fake):
+    res = _run_tool(pv.PcpvRunTool(), fake.params(case_ids=["B"]), fake.ctx())
+    assert res.success and res.content["cases"] == ["B"]
+    assert [c["cases"] for c in fake.calls() if c["step"] == "upload-cases"] == [["B"]]
+    res = _run_tool(pv.PcpvRunTool(), fake.params(case_ids="B, A"), fake.ctx("e2"))
+    assert res.success and res.content["cases"] == ["A", "B"]  # csv order, one upload
+    assert [c["cases"] for c in fake.calls() if c["step"] == "upload-cases"][-1] == ["A", "B"]
+    res = _run_tool(pv.PcpvRunTool(), fake.params(case_ids="B, Z"), fake.ctx("e3"))
+    assert not res.success and "case_ids not found: Z" in res.error
+    res = _run_tool(pv.PcpvRunTool(), fake.params(case_ids=["C"]), fake.ctx("e4"))
+    assert not res.success and "no selected case has a BaseGame round" in res.error
+    res = _run_tool(pv.PcpvRunTool(), fake.params(upload_mode="sometimes"), fake.ctx("e5"))
+    assert not res.success and "upload_mode must be one of all_at_once, per_case" in res.error
+
+
+@needs_node
+def test_short_play_still_exports_and_verifies(fake, monkeypatch):
+    monkeypatch.setenv("FAKE_PLAY_SHORT_ON_CALL", "1")  # the one play call plays 2 of 3 rounds
     res = _run_tool(pv.PcpvRunTool(), fake.params(), fake.ctx())
+    assert res.success
+    steps = [c["step"] for c in fake.calls() if "argv" in c]
+    assert steps == ["import_testdata", "upload", "play", "export_session", "verify_session"]
+    assert res.content["verdict"] == "FAIL"
+    assert res.content["incomplete"] == "2 case(s): 2/3 round(s) played - spin 3: no game response after 3 tries"
+
+
+@needs_node
+def test_per_case_short_play_stops_before_the_next_case(fake, monkeypatch):
+    monkeypatch.setenv("FAKE_PLAY_SHORT_ON_CALL", "1")  # case A plays 1 of 2 rounds
+    res = _run_tool(pv.PcpvRunTool(), fake.params(upload_mode="per_case"), fake.ctx())
     assert res.success
     steps = [c["step"] for c in fake.calls() if "argv" in c]
     assert steps == ["import_testdata", "upload", "play", "export_session", "verify_session"]  # case B not played
@@ -304,11 +346,19 @@ def test_fetch_package_is_skipped_without_url(fake):
 @needs_node
 def test_step_tools_run_their_own_script(fake):
     ctx = fake.ctx(tool="pcpv_upload")
-    res = _run_tool(pv.PcpvUploadTool(), {**fake.params(), "case_id": "B"}, ctx)
-    assert res.success and res.content["case_id"] == "B" and res.content["cases"] == ["B"]
-    res = _run_tool(pv.PcpvUploadTool(), fake.params(), fake.ctx("e3", "pcpv_upload"))
-    assert not res.success and "case_id is required: the folder has 3 cases" in res.error
+    res = _run_tool(pv.PcpvUploadTool(), {**fake.params(), "case_ids": ["B"]}, ctx)
+    assert res.success and res.content["case_ids"] == ["B"] and res.content["cases"] == ["B"]
+    res = _run_tool(pv.PcpvUploadTool(), fake.params(), fake.ctx("e3", "pcpv_upload"))  # no case_ids: all, one upload
+    assert res.success and res.content["case_ids"] == ["A", "B"] and res.content["skipped"] == ["C"]
+    assert res.content["base_rounds"] == 3 and res.content["cases"] == ["A", "B"]
     res = _run_tool(pv.PcpvVerifyTool(), {"game_url": GAME_URL, "package_dir": str(fake.package),
                                          "fixtures_dir": str(fake.engine), "session_id": "S9"}, fake.ctx(tool="pcpv_verify"))
     assert res.success and res.content["verdict"] == "PASS"
     assert [c["argv"] for c in fake.calls() if c["step"] == "verify_session"][-1] == [str(fake.engine), "--online", "S9"]
+
+
+def test_select_cases():
+    groups = [("A", [{"stage": "BaseGame"}, {"stage": "FreeSpin"}]), ("B", [{"stage": "BaseGame"}]), ("C", [{"stage": "FreeSpin"}])]
+    assert pv.select_cases(groups, []) == (groups[:2], ["C"], "")
+    assert pv.select_cases(groups, ["B"]) == ([groups[1]], [], "")
+    assert pv.select_cases(groups, ["X"])[2].startswith("case_ids not found: X")

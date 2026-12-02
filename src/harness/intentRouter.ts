@@ -80,7 +80,7 @@ export const SCENARIOS: TestScenario[] = [
     // Keywords are deliberately multi-word so plain "playcheck" / "portugal" keep routing to the scenarios above.
     id: "pc_portugal_outcome",
     label: "PlayCheck & Portugal Outcome Verification",
-    description: "Upload each .testdata case to Axiom, auto-play it, export the PlayCheck session and verify every transaction: local PlayCheck render + Portugal plugin vs the online reports, cheat hits and expected results",
+    description: "Upload the selected .testdata cases (or all) to Axiom in one go, auto-play their rounds, export the PlayCheck session and verify every transaction: local PlayCheck render + Portugal plugin vs the online reports, cheat hits and expected results",
     keywords: ["playcheck & portugal", "playcheck and portugal", "portugal outcome", "outcome verification", "pcpv", "playcheck portugal outcome", "葡萄牙结果验证", "playcheck 和葡萄牙"],
     agentFile: "",
     skills: [],

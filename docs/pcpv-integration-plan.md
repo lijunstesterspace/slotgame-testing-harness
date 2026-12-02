@@ -3,6 +3,7 @@
 > Status: **P0 in progress** (2026-11-30). Done on branch `feat/pcpv-engine`: tool v1.7 + v1.8 are on the tool's `main` (`147fc52`, tags `v1.7.0` / `v1.8.0`); `engines/pcpv/` imported with `git subtree` (history kept, `app/` + `package.json`), lockfile, `setup-runtime.ps1`, `server/infra/pcpv_runtime.py` (isolated `PLAYWRIGHT_BROWSERS_PATH`). `preview.mjs` run from `engines/pcpv` gives output identical to the tool; the imported scripts have no non-English text; every script has `--ndjson` output (text output unchanged). Still open in P0: headless / cwd-independent check of every script, the 248-transaction regression.
 > Source tool: `playcheck-portugal-verification-tool-web` (branch `auto-download-playcheck`, commit `b7ef49d`, v1.7; last tag `v1.6.0` = `d5ad68f`).
 > Harness baseline: `main` at `d814b18` (app 1.2.2).
+> 2026-12-02 (`feat/pcpv-upload-all`): `pcpv_run` uploads the selected cases (or all) in ONE upload by default and plays them in one go; `upload_mode=per_case` keeps the one-case-at-a-time run for free-spin seed mismatches; `pcpv_upload` takes `case_ids`.
 > P1 backend landed on `feat/pcpv-engine` (app 1.3.0): `pcpv_*` Plugins (7, incl. the `pcpv_run` orchestrator), scenario `pc_portugal_outcome`, pipeline `pc-portugal-outcome-pipeline`, `NodeStepRunner` (Stop = process-tree kill), live progress over SSE, `secrets.py`. Still open in P1: the form panel, PyInstaller bundling of `engines/pcpv`, execution-param redaction, the live smoke + 248 regression through the harness.
 > When a phase lands, update `Slot Game Testing Harness Design Doc.md` in the same PR (see `CLAUDE.md`) and mark the phase done here.
 
@@ -62,7 +63,7 @@ New scenario `pc_portugal_outcome` — "PlayCheck & Portugal Outcome Verificatio
 | package_check | `pcpv_package_check` | `preview.mjs --sources`: game name, CLI version, templates, alphabet, package issues |
 | prepare_cases | `pcpv_cases` | testdata folder → cases + expected rules; validation errors stop the run before upload |
 | accounts | `pcpv_accounts` | optional; check / create / set balance, replace the link's account (confirm first) |
-| upload_and_play | `pcpv_run` | per case: clear → upload → play; resume; keep-awake; cancel waits for the current round |
+| upload_and_play | `pcpv_run` | upload the selected cases (one upload by default; `upload_mode=per_case`: clear → upload → play per case) → play; resume; keep-awake; Stop ends the process tree |
 | export_session | `pcpv_export` | PlayCheck ListGames → Veyron transactions |
 | verify | `pcpv_verify` | all checks in §2 |
 | report | (part of verify, or `pcpv_report`) | report folder chosen by the tester + harness artifacts; listed in HistoryPage |

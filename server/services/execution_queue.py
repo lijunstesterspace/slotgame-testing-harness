@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from server.config import RUNS_DIR, settings
+from server.infra import progress
 from server.infra.logger import log
 from server.infra.storage import StorageAsync
 from server.tools.base import ToolRegistry, ToolResult, HarnessContext
@@ -14,7 +15,8 @@ from server.tools.base import ToolRegistry, ToolResult, HarnessContext
 class ExecutionQueue:
     async def submit(self, *, execution_id: str, tool_name: str, params: dict,
                      context: HarnessContext,
-                     on_event: Callable[[dict], None] | None = None) -> ToolResult:
+                     on_event: Callable[[dict], None] | None = None,
+                     on_progress: Callable[[dict], None] | None = None) -> ToolResult:
         raise NotImplementedError
 
 
@@ -29,7 +31,10 @@ class SerialExecutionQueue(ExecutionQueue):
 
     async def submit(self, *, execution_id: str, tool_name: str, params: dict,
                      context: HarnessContext,
-                     on_event: Callable[[dict], None] | None = None) -> ToolResult:
+                     on_event: Callable[[dict], None] | None = None,
+                     on_progress: Callable[[dict], None] | None = None) -> ToolResult:
+        """Run one tool call under the user's lock. While it runs, ``server.infra.progress.emit`` for this
+        execution goes to ``on_progress`` (default: ``on_event``), so a long tool can stream progress events."""
         user_lock = self._user_locks.setdefault(context.user_id, asyncio.Lock())
         async with user_lock:
             t0 = time.perf_counter()
@@ -47,7 +52,14 @@ class SerialExecutionQueue(ExecutionQueue):
                                        "content": json.dumps(params, ensure_ascii=False),
                                        "status": "running", "timestamp": _ts()})
 
-            result = await plugin.execute(params, ctx)
+            sink = on_progress or on_event
+            if sink:
+                progress.bind(execution_id, sink)
+            try:
+                result = await plugin.execute(params, ctx)
+            finally:
+                if sink:
+                    progress.unbind(execution_id)
 
             # NOTE: this is stored as-is and re-fetched later as the *actual data channel* for
             # async tool results (see verificationEngine.ts's runRealGameVerification, which has

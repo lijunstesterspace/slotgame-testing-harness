@@ -14,6 +14,7 @@ from server.tools.impl.portugal_plugin_reporter_tool import PortugalPluginReport
 from server.tools.impl.portugal_plugin_fetcher_tool import PortugalPluginFetcherTool
 from server.tools.impl.portugal_plugin_symbol_map_tool import PortugalPluginSymbolMapTool
 from server.tools.impl.playcheck_verifier_tool import PlaycheckVerifierTool
+from server.tools.impl.playcheck_portugal_verifier import PCPV_TOOLS
 
 BUILTIN_TOOLS: list = [
     TestdataParserTool(),
@@ -32,6 +33,7 @@ BUILTIN_TOOLS: list = [
     PortugalPluginFetcherTool(),
     PortugalPluginSymbolMapTool(),
     PlaycheckVerifierTool(),
+    *PCPV_TOOLS,  # pcpv_fetch_package / _preview / _upload / _play / _export / _verify / pcpv_run
 ]
 __all__ = [
     "BUILTIN_TOOLS",
@@ -41,4 +43,5 @@ __all__ = [
     "PortugalPluginParserTool", "PortugalPluginReporterTool", "PortugalPluginFetcherTool",
     "PortugalPluginSymbolMapTool",
     "PlaycheckVerifierTool",
+    "PCPV_TOOLS",
 ]

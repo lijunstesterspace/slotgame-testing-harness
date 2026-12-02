@@ -1,0 +1,22 @@
+{
+  "currency": "USD",
+  "veyron": {
+    "folder": null,
+    "urlTemplate": null,
+    "waitMs": 120000
+  },
+  "spin": {
+    "key": "Space",
+    "click": null,
+    "continueClick": {
+      "x": 640,
+      "y": 400
+    }
+  },
+  "viewport": {
+    "width": 1280,
+    "height": 800
+  },
+  "settleMs": 12000,
+  "roundTimeoutMs": 300000
+}

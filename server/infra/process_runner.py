@@ -2,7 +2,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 from server.infra.logger import log
 
@@ -23,7 +23,10 @@ async def run(
     timeout_sec: int = 120,
     on_stdout: Callable[[str], None] | None = None,
     on_stderr: Callable[[str], None] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> CompletedProcess:
+    """Run ``cmd`` in ``work_dir``. ``env`` replaces the child's environment when given
+    (e.g. ``pcpv_runtime.engine_env()``); ``None`` inherits the harness's environment."""
     import time
     t0 = time.perf_counter()
     work_dir = Path(work_dir)
@@ -34,6 +37,7 @@ async def run(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(work_dir),
+            env=dict(env) if env is not None else None,
         )
     except FileNotFoundError as e:
         dt_ms = int((time.perf_counter() - t0) * 1000)

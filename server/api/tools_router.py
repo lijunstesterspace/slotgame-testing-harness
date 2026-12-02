@@ -19,6 +19,8 @@ SCENARIO_PLUGINS: dict[str, list[str]] = {
     "easyhelp_checking": ["html_to_text_converter", "diff_comparator", "helpfile_report", "helpfile_analyzer"],
     "portugal_plugin": ["portugal_plugin_symbol_map", "portugal_plugin_fetcher", "portugal_plugin_parser", "portugal_plugin_reporter"],
     "playcheck_verification": ["playcheck_verifier"],
+    "pc_portugal_outcome": ["pcpv_fetch_package", "pcpv_preview", "pcpv_upload", "pcpv_play", "pcpv_export",
+                            "pcpv_verify", "pcpv_run"],
 }
 
 
@@ -67,6 +69,12 @@ async def execute_sync(req: ExecuteReq, request: Request, user=Depends(require_u
     ctx = HarnessContext(execution_id=eid, user_id=user["id"], user_role=user["role"],
                          session_token=user["token"], work_dir="")
     queue = shared.execution_queue
+
+    async def _progress(evt: dict) -> None:
+        # live progress of a long tool (server.infra.progress) -> GET /api/executions/stream/{eid},
+        # so a pipeline step started through this sync route can be followed while it runs
+        await shared.sse_hub.publish(eid, evt)
+
     # Wait as long as the plugin itself declares (browser-driven steps such as
     # portugal_plugin_fetcher need minutes); 30s stays the floor for quick tools.
     try:
@@ -75,7 +83,8 @@ async def execute_sync(req: ExecuteReq, request: Request, user=Depends(require_u
         tool_timeout = 30
     try:
         res = await asyncio.wait_for(
-            queue.submit(execution_id=eid, tool_name=req.tool_name, params=req.params, context=ctx),
+            queue.submit(execution_id=eid, tool_name=req.tool_name, params=req.params, context=ctx,
+                         on_progress=_progress),
             timeout=tool_timeout,
         )
     except asyncio.TimeoutError:

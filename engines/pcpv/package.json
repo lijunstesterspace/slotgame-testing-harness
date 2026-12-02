@@ -1,0 +1,14 @@
+{
+  "name": "playcheck-portugal-verification-tool",
+  "version": "1.8.0",
+  "private": true,
+  "description": "Local web tool: upload testdata, auto-play the game, export PlayCheck data and verify PlayCheck pages and the Portugal plugin outcome against the local PlayCheck package.",
+  "type": "module",
+  "scripts": {
+    "start": "node tool/server.mjs"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "playwright": "1.49.1"
+  }
+}

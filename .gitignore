@@ -206,3 +206,6 @@ server/static/
 build/
 dist/
 *.manifest
+
+# PCPV engine sources live under engines/pcpv/app/lib/ - not ignored by the Python 'lib/' rule above
+!engines/pcpv/app/lib/

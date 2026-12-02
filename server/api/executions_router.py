@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from server.config import RUNS_DIR
 from server.infra import cancellation
+from server.services import pcpv_progress
 from server.infra.security import require_user
 from server.main import shared
 from server.infra.storage import StorageAsync
@@ -140,6 +141,110 @@ async def cancel_execution(eid: str, user=Depends(require_user())):
         raise HTTPException(status_code=404, detail="not_found")
     cancelled = cancellation.request_cancel(eid)
     return {"ok": cancelled}
+
+
+# ---- PCPV run state: progress, continue / resume-run / reverify ----
+# The standalone PCPV tool's Continue (a paused run, same server session), resume-run (an unfinished run from the
+# Reports list, state rebuilt from tool.log) and reverify (export + verify again, no play) become operations on a
+# pcpv_run execution. Its progress is saved in executions.progress_json (server/services/pcpv_progress.py); a run
+# folder's tool.log is the fallback. All three run pcpv_run in the background - follow them on
+# GET /api/executions/stream/{id} like any async tool, Stop with POST /api/executions/{id}/cancel.
+#   continue    the SAME execution plays the rounds not covered yet, then exports + verifies the whole run
+#   resume-run  a NEW execution (resumed_from = this one) does the same in this run's folder
+#   reverify    a NEW execution exports + verifies this run again without playing
+
+class PcpvResumeReq(BaseModel):
+    """Optional overrides; by default the run folder's config.json (game URL, package, key) and the run's own
+    upload mode / online setting are used."""
+    game_url: str | None = None
+    package_dir: str | None = None
+    key_file: str | None = None
+    upload_mode: str | None = None
+    online: bool | None = None
+
+
+async def _pcpv_state(eid: str, user: dict) -> tuple[dict, dict | None, bool]:
+    storage: StorageAsync = shared.storage
+    row = await storage.get_execution(eid)
+    if row is None or row["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="not_found")
+    saved = await pcpv_progress.load(eid)
+    run_dir = Path((saved or {}).get("run_dir") or (RUNS_DIR / eid / "pcpv_run"))
+    prog = saved
+    if prog is None and (run_dir / "cases.csv").is_file():  # no record: the run folder's tool.log
+        from server.tools.impl.playcheck_portugal_verifier import read_cases_csv
+        prog = pcpv_progress.progress_from_log(run_dir, read_cases_csv(run_dir / "cases.csv"))
+    running = (pcpv_progress.is_active(run_dir) or _launch_key(run_dir) in _launching
+               or (row["status"] == "RUNNING" and cancellation.is_registered(eid)))
+    return row, prog, running
+
+
+# run folders whose continue / resume-run / reverify was started and has not finished yet: covers the time the call
+# waits for the queue, before pcpv_run claims the folder, so a second click cannot start a duplicate
+_launching: set[str] = set()
+
+
+def _launch_key(run_dir: Path) -> str:
+    return str(run_dir.resolve()).lower()
+
+
+@router.get("/{eid}/progress")
+async def pcpv_progress_of(eid: str, user=Depends(require_user())):
+    """A pcpv_run execution's saved run state and which of continue / resume-run / reverify apply."""
+    _row, prog, running = await _pcpv_state(eid, user)
+    acts = pcpv_progress.actions(prog, running=running)
+    summary = None
+    if prog:
+        summary = {k: v for k, v in prog.items() if k != "rounds"}
+        summary["rounds_recorded"] = len(prog.get("rounds") or [])
+    return {"execution_id": eid, "running": running, "progress": summary,
+            "actions": {"continue": acts["resume"], "resume_run": acts["resume"], "reverify": acts["reverify"],
+                        "rounds_left": acts.get("rounds_left", 0), "reason": acts["reason"]}}
+
+
+def _resume_params(eid: str, req: PcpvResumeReq | None, **extra) -> dict:
+    params = {k: v for k, v in (req.model_dump() if req else {}).items() if v not in (None, "")}
+    return {**params, "resume_from": eid, **extra}
+
+
+async def _pcpv_start(eid: str, req: PcpvResumeReq | None, user: dict, *, op: str) -> dict:
+    from server.api.tools_router import start_in_background
+    row, prog, running = await _pcpv_state(eid, user)
+    acts = pcpv_progress.actions(prog, running=running)
+    if running:
+        raise HTTPException(status_code=409, detail="pcpv_run_still_going")
+    if op == "reverify" and not acts["reverify"]:
+        raise HTTPException(status_code=400, detail=f"cannot_reverify: {acts['reason'] or 'no PlayCheck session known'}")
+    if op != "reverify" and not acts["resume"]:
+        raise HTTPException(status_code=400, detail=f"nothing_to_resume: {acts['reason'] or 'every round is covered'}")
+    storage: StorageAsync = shared.storage
+    if op == "continue":
+        target = eid
+    else:
+        target = await storage.new_execution(user_id=user["id"], intent=f"pcpv_{op.replace('-', '_')}:{eid}",
+                                             workflow_stage=row["workflow_stage"], status="PENDING",
+                                             llm_provider=None, llm_model=None, resumed_from=eid)
+    params = _resume_params(eid, req, **({"verify_only": True} if op == "reverify" else {}))
+    key = _launch_key(Path(prog["run_dir"]))
+    _launching.add(key)
+    await start_in_background(eid=target, tool_name="pcpv_run", params=params, user=user,
+                              on_finish=lambda: _launching.discard(key))
+    return {"ok": True, "execution_id": target, "resumed_from": eid, "operation": op}
+
+
+@router.post("/{eid}/continue")
+async def pcpv_continue(eid: str, req: PcpvResumeReq | None = None, user=Depends(require_user())):
+    return await _pcpv_start(eid, req, user, op="continue")
+
+
+@router.post("/{eid}/resume-run")
+async def pcpv_resume_run(eid: str, req: PcpvResumeReq | None = None, user=Depends(require_user())):
+    return await _pcpv_start(eid, req, user, op="resume-run")
+
+
+@router.post("/{eid}/reverify")
+async def pcpv_reverify(eid: str, req: PcpvResumeReq | None = None, user=Depends(require_user())):
+    return await _pcpv_start(eid, req, user, op="reverify")
 
 
 @router.get("/runs/{execution_id}/{tool_name}/{filename:path}")

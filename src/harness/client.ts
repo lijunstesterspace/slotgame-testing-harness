@@ -10,6 +10,8 @@ import type {
   ExecutionDetailResponse,
   TestRecordDto,
   SseDoneEvent,
+  PcpvProgressResponse,
+  PcpvResumeOverrides,
 } from "./sharedTypes";
 
 const DEFAULT_BASE = import.meta.env.VITE_HARNESS_API_BASE ?? "";
@@ -118,6 +120,25 @@ export class HarnessClient {
 
   async getExecution(eid: string): Promise<ExecutionDetailResponse> {
     return jsonFetch(`/api/executions/${eid}`);
+  }
+
+  // ---- PCPV run state (the standalone tool's Continue / resume-run / reverify) ----
+  /** A pcpv_run execution's saved progress and which operations apply. */
+  async getPcpvProgress(eid: string): Promise<PcpvProgressResponse> {
+    return jsonFetch(`/api/executions/${encodeURIComponent(eid)}/progress`);
+  }
+
+  /** Continue (same execution), resume-run (new execution, resumed_from = eid) or reverify (new execution,
+   * export + verify only). Returns the execution to follow with streamExecution(). */
+  async pcpvOperation(
+    eid: string,
+    op: "continue" | "resume-run" | "reverify",
+    overrides: PcpvResumeOverrides = {},
+  ): Promise<{ ok: boolean; execution_id: string; resumed_from: string; operation: string }> {
+    return jsonFetch(`/api/executions/${encodeURIComponent(eid)}/${op}`, {
+      method: "POST",
+      body: JSON.stringify(overrides),
+    });
   }
 
   streamExecution(eid: string, cb: HarnessStreamCallback): () => void {

@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 from pathlib import Path
+from typing import Callable
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel
 
@@ -99,7 +100,6 @@ async def execute_sync(req: ExecuteReq, request: Request, user=Depends(require_u
 async def execute_async(req: ExecuteAsyncReq, request: Request, user=Depends(require_user())):
     """Long-running tool dispatcher: immediately returns execution_id and runs in background task.
     Stream progress via GET /api/executions/stream/{execution_id} (handled in executions_router via shared SSE hub)."""
-    from server.tools.base import HarnessContext
     storage = shared.storage
     eid = req.execution_id or await storage.new_execution(
         user_id=user["id"], intent=f"async_tool:{req.tool_name}", workflow_stage=0,
@@ -110,7 +110,18 @@ async def execute_async(req: ExecuteAsyncReq, request: Request, user=Depends(req
                                            workflow_stage=0, status="PENDING",
                                            llm_provider=None, llm_model=None)
         eid = eid2
-    await storage.update_execution_status(eid, "RUNNING")
+    await start_in_background(eid=eid, tool_name=req.tool_name, params=req.params, user=user)
+    return {"ok": True, "execution_id": eid}
+
+
+async def start_in_background(*, eid: str, tool_name: str, params: dict, user: dict,
+                              on_finish: "Callable[[], None] | None" = None) -> None:
+    """Mark the execution RUNNING and run one tool call for it in a background task; progress, the final status
+    and `done` go to GET /api/executions/stream/{eid}. Shared by /execute-async and the execution routes that
+    start a tool themselves (PCPV continue / resume-run / reverify). ``on_finish`` runs when the call is over."""
+    from server.tools.base import HarnessContext
+    storage = shared.storage
+    await storage.update_execution_status(eid, "RUNNING", finished_at=None, error_message=None)
     ctx = HarnessContext(execution_id=eid, user_id=user["id"], user_role=user["role"],
                          session_token=user["token"], work_dir="")
     hub = shared.sse_hub
@@ -120,7 +131,7 @@ async def execute_async(req: ExecuteAsyncReq, request: Request, user=Depends(req
             await hub.publish(eid, evt)
         try:
             res = await shared.execution_queue.submit(
-                execution_id=eid, tool_name=req.tool_name, params=req.params,
+                execution_id=eid, tool_name=tool_name, params=params,
                 context=ctx, on_event=_evt)
             await hub.publish(eid, {"type": "HARNESS_EVENT", "content": f"Tool completed success={res.success}",
                                     "status": "success" if res.success else "error",
@@ -132,9 +143,11 @@ async def execute_async(req: ExecuteAsyncReq, request: Request, user=Depends(req
         except Exception as e:
             await storage.update_execution_status(eid, "FAILED", error_message=str(e))
             await hub.publish_done(eid, success=False, total_ms=0)
+        finally:
+            if on_finish:
+                on_finish()
 
     asyncio.create_task(_bg())
-    return {"ok": True, "execution_id": eid}
 
 
 @router.post("/upload-testdata")

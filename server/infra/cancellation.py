@@ -21,6 +21,11 @@ def unregister(execution_id: str) -> None:
     _cancel_fns.pop(execution_id, None)
 
 
+def is_registered(execution_id: str) -> bool:
+    """True while a cancellable tool of this execution is running."""
+    return execution_id in _cancel_fns
+
+
 def request_cancel(execution_id: str) -> bool:
     """Returns True if a cancellable task was found and its teardown was invoked."""
     fn = _cancel_fns.get(execution_id)

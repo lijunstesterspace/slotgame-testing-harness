@@ -2,7 +2,16 @@
 
 > **Language**: English only. The earlier Chinese version of this document was removed on 2026-10-08 (company repositories must be in English); this English text is now the single authoritative version.
 
-> **Synced with code at**: `4b02a9a` (2026-11-16, release 1.2.2). Every feature commit should update this document in the same PR; doc-only catch-up revisions go on the `docs/design-doc-sync` branch (see `CLAUDE.md`).
+> **Synced with code at**: `fcb192b` (2026-12-02, branch `feat/pcpv-resume-state`, app version 1.3.0 unreleased). Every feature commit should update this document in the same PR; doc-only catch-up revisions go on the `docs/design-doc-sync` branch (see `CLAUDE.md`).
+
+> **Revision note (2026-12-02, PCPV run state & resume — still app version 1.3.0, unreleased)**
+>
+> - `pcpv_run` saves its run state on the execution row after **every played round**: new columns `executions.progress_json` and `executions.resumed_from`, added to an existing `harness.db` by `init_db` (12.4). The record holds the phase, run folder, upload mode, PlayCheck session id(s), first transaction, every played round (txn, session, seed, win), the number of case rounds covered, extra spins, batches and the final verdict — no secret (the game URL with its password stays in the run folder's `config.json`). New module `server/services/pcpv_progress.py`.
+> - Coverage follows the standalone tool's `progressFromLog`: the played rounds' seeds are walked in order against the base rounds of `cases.csv`; a seed that is not the next expected `batch/index` is an extra spin. `pcpv_run` also writes the tool's round lines to the run folder's `tool.log`, which is the fallback when there is no DB record — so a run folder made by the standalone tool can be resumed too.
+> - `pcpv_run` new params `resume_from` (execution id), `run_dir` (run folder without a record) and `verify_only`: a resume uploads and plays **only the rounds not covered yet** (`cases.remaining.csv`, or one file per case with `per_case`), then exports from the run's first transaction and verifies the whole run; `verify_only` exports and verifies again without playing. `game_url`, `package_dir` and `testdata_dir` are no longer required by the schema (a new run still needs them; a resume takes them from `config.json`). One `pcpv_run` per run folder at a time. Plugin version 0.1.0 → 0.2.0.
+> - The tool's Continue / resume-run / reverify become execution operations (12.2): `GET /api/executions/{id}/progress`, `POST /api/executions/{id}/continue` (same execution), `/resume-run` (new execution, `resumed_from` = id), `/reverify` (new execution, export + verify only). `POST /api/tools/execute-async`'s background runner is now the shared `start_in_background`. `cancellation.is_registered` added.
+> - Frontend: `client.ts` `getPcpvProgress` / `pcpvOperation` and their types; no button calls them yet (13 #15).
+> - Tests: `tests/test_pcpv_resume_routes.py` (migration, routes) and resume / log-fallback / reverify / Stop-then-Continue cases in `tests/test_playcheck_portugal_verifier.py`; the fake engine now plays the uploaded seeds in order (176 tests total).
 
 > **Revision note (2026-12-02, PCPV upload mode — still app version 1.3.0, unreleased)**
 >
@@ -209,7 +218,7 @@ Pure-code tools, implemented in Python as `server/tools/impl/*_tool.py`, all sub
 | EasyHelp Checking | `html_to_text_converter`, `diff_comparator` (with keyword highlighting and Excel output), `helpfile_report` (deterministic `helpfile_report.html` / `.json`, no AI), `helpfile_analyzer` (optional; calls local Ollama server-side to analyze that report) |
 | Portugal Plugin | `portugal_plugin_symbol_map`, `portugal_plugin_fetcher` (Selenium → Game History → PlayCheck to fetch the outcome), `portugal_plugin_parser`, `portugal_plugin_reporter` (TXT/JSON/HTML reports) |
 | PlayCheck Verification | `playcheck_verifier` (Playwright: launch → cheats → spin → open PlayCheck in the same session → compare reel grids + financials; PASS / FAIL / REVIEW report) |
-| PlayCheck & Portugal Outcome Verification | `pcpv_run` (orchestrator: upload the selected cases → play → export → verify, one tool call; `upload_mode` = `all_at_once` (default, one upload) / `per_case`), and the step Plugins `pcpv_fetch_package`, `pcpv_preview`, `pcpv_upload`, `pcpv_play`, `pcpv_export`, `pcpv_verify` — all run the PCPV engine (`engines/pcpv`, Node child processes via `NodeStepRunner`, `--ndjson`); PASS / FAIL verdict + HTML report |
+| PlayCheck & Portugal Outcome Verification | `pcpv_run` (orchestrator: upload the selected cases → play → export → verify, one tool call; `upload_mode` = `all_at_once` (default, one upload) / `per_case`; run state saved on the execution after every round, `resume_from` / `run_dir` / `verify_only` continue or re-verify a run), and the step Plugins `pcpv_fetch_package`, `pcpv_preview`, `pcpv_upload`, `pcpv_play`, `pcpv_export`, `pcpv_verify` — all run the PCPV engine (`engines/pcpv`, Node child processes via `NodeStepRunner`, `--ndjson`); PASS / FAIL verdict + HTML report |
 
 > Note: the originally planned "Google Sheet Reader Plugin (spreadsheet API connection, raw-data fetching)" is **not implemented**. TestData generation currently takes its data from sheet rows the user **pastes** into the input box, or a local text/CSV file attached via "+" (read in the browser and folded into the input box); a Google Sheet URL in the input box is only used for scenario/URL-type validation and is never fetched.
 
@@ -367,7 +376,8 @@ slotgame-testing-harness/
 │   ├── main.py                # app entry, SSE hub, static file hosting
 │   ├── config.py              # port, CORS, data dir (server/data/)
 │   ├── api/                   # tools_router / executions_router / records_router
-│   ├── services/execution_queue.py  # serial execution queue
+│   ├── services/              # execution_queue (serial execution queue) /
+│   │                          #   pcpv_progress (pcpv_run run state: harness.db record, tool.log fallback, resume coverage)
 │   ├── infra/                 # storage (SQLite) / security / cancellation / process_runner / logger /
 │   │                          #   pcpv_runtime (engines/pcpv paths, install check, isolated child env) /
 │   │                          #   node_step_runner (engine steps as child processes, Stop = process-tree kill) /
@@ -382,7 +392,7 @@ slotgame-testing-harness/
 ├── docs/                      # supplementary design notes and plans
 ├── engines/pcpv/              # PlayCheck & Portugal verification engine (git subtree of the standalone tool's
 │                              #   app/ scripts, Node); runtime installed by setup-runtime.ps1, not committed.
-│                              #   Not called by any Plugin yet (planned: pcpv_* Plugins, see docs/pcpv-integration-plan.md)
+│                              #   Run by the pcpv_* Plugins (see docs/pcpv-integration-plan.md)
 ├── build.py / slot_harness.spec / harness.cmd   # PyInstaller + pywebview desktop packaging
 ├── generate_testdata.py       # standalone CLI script
 └── assign_testdata_accounts.py  # CLI: rewrite each .testdata <Key loginName> to its own test account
@@ -993,6 +1003,10 @@ function selectModel(task: TestTask): "local" | "cloud" {
 | `GET /api/executions/mine` / `GET /api/executions/{id}` | Execution history list / execution detail (with tool_calls and records) |
 | `GET /api/executions/stream/{id}` | SSE event stream (`harness_event` / `done` / `ping`): replays the execution's recorded tool calls, then live events; an execution that has already finished gets `done` immediately after the replay |
 | `POST /api/executions/{id}/cancel` | Requests cancellation of a running browser-driven Plugin |
+| `GET /api/executions/{id}/progress` | A `pcpv_run` execution's saved run state (without the per-round list; from its run folder's `tool.log` when there is no record), whether it is still running, and which of continue / resume-run / reverify apply |
+| `POST /api/executions/{id}/continue` | PCPV Continue: the **same** execution runs `pcpv_run` with `resume_from = id` in the background (plays the rounds not covered yet, then exports + verifies the whole run). Optional body: `game_url`, `package_dir`, `key_file`, `upload_mode`, `online` (default: the run folder's `config.json` and the run's own settings). 409 while the run is still going or a start is pending, 400 when no round is left |
+| `POST /api/executions/{id}/resume-run` | PCPV resume-run: the same in a **new** execution (`resumed_from` = id, intent `pcpv_resume_run:<id>`) in the original run folder |
+| `POST /api/executions/{id}/reverify` | PCPV reverify: a **new** execution (intent `pcpv_reverify:<id>`) runs `pcpv_run` with `verify_only` — export + verify again, no play; 400 when no PlayCheck session is known |
 | `POST /api/executions/audit-llm` | Records an LLM-call audit entry (not currently called by the frontend) |
 | `GET /api/executions/runs/{id}/{tool}/{file}` | Downloads an artifact from an execution's working directory |
 | `GET/POST /api/records/...` | Batch-save test records, download `outcome.zip`, download `artifacts/{file}` |
@@ -1007,13 +1021,14 @@ function selectModel(task: TestTask): "local" | "cloud" {
 - `SerialExecutionQueue`: runs **serially** under a per-user asyncio lock so multiple browser sessions (Selenium or Playwright) don't collide (the interface leaves room to swap in a parallel queue);
 - `progress`: while a call runs, `SerialExecutionQueue.submit` binds a sink for its execution (`on_progress`, default `on_event`); a Plugin calls `await progress.emit(ctx.execution_id, progress.event(...))` to push `harness_event` items to `GET /api/executions/stream/{id}` mid-run (the `pcpv_*` Plugins forward every engine event this way). Without a sink emit is a no-op;
 - `NodeStepRunner` (`server/infra/node_step_runner.py`): the `pcpv_*` Plugins start each engine step as `node engines/pcpv/app/<step>.mjs … --ndjson` with the isolated env of `pcpv_runtime.engine_env()`; exit codes 0 / 1 / 2 = ran / runtime error / bad input;
+- PCPV run state (`server/services/pcpv_progress.py`): `pcpv_run` saves its progress on the execution row after every played round and at each phase change (`prepare` → `play` → `export` → `verify` → `done`, or `stopped` / `failed`), and appends the standalone tool's round lines to `<run folder>/tool.log`. A resume (`resume_from` / `run_dir`) reads the record — or, without one, `tool.log` — walks the played seeds against `cases.csv`'s base rounds (the tool's rule: an unexpected seed is an extra spin), uploads and plays only the rest, and exports from the run's first transaction. A save that fails is logged and never stops the run. One `pcpv_run` per run folder at a time (`claim` / `release`); the continue / resume-run / reverify routes also refuse a second start while one is still queued;
 - `cancellation`: browser-driven Plugins register a cancel callback, which the cancel endpoint invokes — the `pcpv_*` Plugins register `NodeStepRunner.cancel`, which ends the running step's whole process tree (`taskkill /T /F`; POSIX process group) and keeps later steps from starting; `portugal_plugin_fetcher` registers a WebDriver force-close, `testdata_verifier_harness` and `testdata_verifier_local` register a cancel event their Playwright session checks.
 
 ### 12.4 Data Storage
 
 SQLite (`server/data/harness.db`) with four tables:
 
-- `executions`: one run (intent, stage, status, LLM provider/model, token counts, duration, error);
+- `executions`: one run (intent, stage, status, LLM provider/model, token counts, duration, error), plus `progress_json` (a long Plugin's resumable run state — today `pcpv_run`'s, see 12.3) and `resumed_from` (the execution a PCPV resume-run / reverify continues). `init_db` adds these two columns to an older database; `GET /api/executions/mine` returns `has_progress` instead of the record itself;
 - `tool_calls`: each Plugin call (params, success, result snippet, artifacts, duration, error);
 - `test_records`: test records from TestData generation (case, format, module, batch/index, file name, XML snippet);
 - `llm_audit`: LLM-call audit (nothing writes to it today).
@@ -1042,4 +1057,4 @@ The following inconsistencies — within the code, or between the code and the p
 | 12 | `testdata_verifier_harness` accepts a direct game launch URL, where Product Id / Client Id are not needed (both are optional on the backend), but `verificationEngine.ts` always requires both and its error text asks for a "Titan Harness launcher page URL" | The direct-URL mode is harder to use from the UI than the Plugin allows | Addressed for local links: the "Local link (all files)" method runs `testdata_verifier_local`, which takes the direct URL alone (no Product Id / Client Id, env optional) and uploads + plays each file in turn as the link's account |
 | 13 | A feature round written as its own `<Spin stage="FreeSpin">` record (TGPF, WG3) is judged against the `<TestData>` echoes of the play its BaseGame trigger started; which response (if any) echoes such a record has not been confirmed on a live run — the one game confirmed so far only echoes the triggering `<Spin>` itself | Such records may be reported `SEED_NOT_ECHOED` (failed, with whether the feature stage was played) even when the game used the seed | Open — confirm on a live run |
 | 14 | `playcheck_verifier` (new 2026-11-16): the cheat-application path (`setCheat` / URL hash) and the PlayCheck GameDetail DOM selector (`playcheck._PC_GAME_DETAIL_JS`) are best-effort heuristics, self-described as UNVERIFIED and not yet confirmed on a live run | When the selector misses, the reel grid comes back empty and is reported as a `no_grid` finding (`REVIEW`) — never a silent pass (the reel compare now also `FAIL`s on a dimension mismatch and `REVIEW`s on an unmapped icon) | Open — confirm on a live run |
-| 15 | `pc_portugal_outcome` (new 2026-11-30): the frontend has no form panel yet; parameters come from `key = value` lines in the input box (interim). The Windows process-tree kill (`taskkill /T /F`), `keep_awake`, and the upload / play / export / online-verify steps through the harness have not been run on a live GTP yet (unit tests use a fake engine; the package check ran against a real package). Report pages link the PlayCheck package's images by relative path outside the run folder, which `GET /api/executions/runs/...` does not serve | The scenario is usable for backend testing; images may be missing in a report opened through the harness | Open |
+| 15 | `pc_portugal_outcome` (new 2026-11-30): the frontend has no form panel yet; parameters come from `key = value` lines in the input box (interim). The Windows process-tree kill (`taskkill /T /F`), `keep_awake`, and the upload / play / export / online-verify steps through the harness have not been run on a live GTP yet (unit tests use a fake engine; the package check ran against a real package). Report pages link the PlayCheck package's images by relative path outside the run folder, which `GET /api/executions/runs/...` does not serve. Continue / resume-run / reverify (added 2026-12-02) are backend routes plus `client.ts` methods only — no button in the UI calls them yet — and have been run only against the fake engine | The scenario is usable for backend testing; images may be missing in a report opened through the harness; a stopped or interrupted run can be resumed through the API only | Open |

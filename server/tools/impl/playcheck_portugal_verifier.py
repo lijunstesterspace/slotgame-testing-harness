@@ -16,6 +16,14 @@ Orchestrator (the scenario's main stage):
     pcpv_run            import -> upload -> play -> export -> verify, in ONE tool call, so the whole run holds the
                         execution queue's lock and registers one cancel callback.
 
+Run state and resume (server.services.pcpv_progress): pcpv_run saves the run's progress - PlayCheck session, first
+transaction, every played round and how many case rounds it covers - on its execution row (executions.progress_json)
+after every round, and writes the standalone tool's round lines to the run folder's tool.log as the fallback.
+    resume_from=<eid> / run_dir=<folder>   upload and play only the rounds not covered yet, then export + verify the
+                                           whole run (the tool's Continue / resume-run);
+    + verify_only=true                     export + verify again without playing (the tool's reverify).
+The execution routes POST /api/executions/{id}/continue | resume-run | reverify start these.
+
 Upload modes (pcpv_run ``upload_mode``):
     all_at_once (default)  the selected cases (empty = all) go up as ONE testdata, then all their rounds are played
                            in one go;
@@ -43,9 +51,10 @@ from urllib.parse import parse_qsl, quote, urlparse
 from server.config import DATA_DIR, RUNS_DIR
 from server.infra import cancellation, pcpv_runtime, progress, secrets
 from server.infra.node_step_runner import NodeStepRunner, StepOutcome, keep_awake
+from server.services import pcpv_progress
 from server.tools.base import HarnessContext, ToolInfo, ToolInputSchema, ToolParameter, ToolPlugin, ToolResult
 
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.2.0"
 PCPV_DATA = DATA_DIR / "pcpv"            # browser profiles (PlayCheck / gametechnology.io logins) + packages
 CASES_HEADER = ["case_id", "stage", "comment", "batch", "index", "token", "random", "expected", "note"]
 
@@ -549,39 +558,62 @@ class PcpvRunTool(_PcpvTool):
     description = ("Full PlayCheck & Portugal outcome run in one call: import the testdata folder, upload the selected "
                    "cases (empty = all) - by default together in one upload, or one case at a time with "
                    "upload_mode=per_case - play their rounds, export the PlayCheck session and verify every transaction "
-                   "offline + online. Holds the execution queue for the whole run; Stop ends the running step's "
-                   "node / Chromium / ffmpeg process tree.")
+                   "offline + online. The run's progress (session, first transaction, covered rounds) is saved on the "
+                   "execution after every round; resume_from / run_dir continue a stopped or interrupted run (only the "
+                   "rounds not covered yet are uploaded and played) and verify_only exports and verifies it again. "
+                   "Holds the execution queue for the whole run; Stop ends the running step's node / Chromium / ffmpeg "
+                   "process tree.")
     params = [
-        P_GAME_URL(), P_PACKAGE(),
-        _p("testdata_dir", desc="Folder with the .testdata files (one file = one case)", required=True),
-        _p("case_ids", "array", "Cases to run (file names without .testdata); empty = all"),
-        ToolParameter(name="upload_mode", type="string", default="all_at_once", enum=list(UPLOAD_MODES),
-                      description="all_at_once: the selected cases in ONE upload, then all their rounds are played; "
-                                  "per_case: each case uploaded and played before the next (use it when a free spin "
-                                  "took another case's seed)"),
+        P_GAME_URL(False), P_PACKAGE(False),
+        _p("testdata_dir", desc="Folder with the .testdata files (one file = one case). Required for a new run"),
+        _p("case_ids", "array", "Cases to run (file names without .testdata); empty = all. New runs only"),
+        ToolParameter(name="upload_mode", type="string", enum=list(UPLOAD_MODES),
+                      description="all_at_once (default for a new run): the selected cases in ONE upload, then all "
+                                  "their rounds are played; per_case: each case uploaded and played before the next "
+                                  "(use it when a free spin took another case's seed). A resume keeps the run's mode "
+                                  "unless this is given"),
         P_KEY, P_SHOT,
         _p("online", "boolean", "Compare with the live PlayCheck / Portugal report as well", default=True),
+        _p("resume_from", desc="Execution id of an earlier pcpv_run to continue: its saved progress (or, without one, "
+                               "its run folder's tool.log) says which rounds are covered; only the others are uploaded "
+                               "and played, then the whole run is exported and verified. game_url / package_dir / "
+                               "key_file default to the run folder's config.json"),
+        _p("run_dir", desc="Run folder to continue when there is no execution record for it (e.g. a run folder of the "
+                           "standalone PCPV tool, with cases.csv, config.json and tool.log)"),
+        _p("verify_only", "boolean", "With resume_from / run_dir: export the run's PlayCheck session and verify "
+                                     "again, without playing", default=False),
     ]
     timeout = 8 * 3600
 
     async def _run_impl(self, params: dict[str, Any], ctx: HarnessContext) -> ToolResult:
+        if params.get("resume_from") or params.get("run_dir"):
+            return await self._resume(params, ctx)
+        if params.get("verify_only"):
+            return ToolResult(success=False, error="verify_only needs resume_from or run_dir (the run to verify again)")
+        if not params.get("testdata_dir"):
+            return ToolResult(success=False, error="missing_required_param:testdata_dir")
         if problem := self.check_game(params) or self.runtime_problem():
             return ToolResult(success=False, error=problem)
+        mode = params.get("upload_mode") or "all_at_once"
+        if mode not in UPLOAD_MODES:
+            return ToolResult(success=False, error=f"upload_mode must be one of {', '.join(UPLOAD_MODES)}")
         key = secrets.find_testdata_plugin_file(params.get("key_file"))
         if not key.ok:
             return ToolResult(success=False, error=f"key_file: {key.problem}")
         run_dir = self.run_dir({}, ctx)
-        config = self.write_config(run_dir, game_url=params["game_url"], package_dir=params["package_dir"], key_file=key.path,
-                                   event_shot_delay_ms=params.get("event_shot_delay_ms") or 3000)
-        runner = self.runner(ctx, run_dir, config)
-        with self.cancellable(ctx, runner), keep_awake():
-            return await self._run(runner, params, ctx, run_dir)
+        if not pcpv_progress.claim(run_dir):
+            return ToolResult(success=False, error=f"a run is already going in {run_dir}")
+        try:
+            config = self.write_config(run_dir, game_url=params["game_url"], package_dir=params["package_dir"],
+                                       key_file=key.path, event_shot_delay_ms=params.get("event_shot_delay_ms") or 3000)
+            runner = self.runner(ctx, run_dir, config)
+            with self.cancellable(ctx, runner), keep_awake():
+                return await self._new_run(runner, params, ctx, run_dir, mode)
+        finally:
+            pcpv_progress.release(run_dir)
 
-    async def _run(self, runner: NodeStepRunner, params: dict, ctx: HarnessContext, run_dir: Path) -> ToolResult:
-        mode = params.get("upload_mode") or "all_at_once"
-        if mode not in UPLOAD_MODES:
-            return ToolResult(success=False, error=f"upload_mode must be one of {', '.join(UPLOAD_MODES)}")
-        await self.say(ctx, f"Run folder: {run_dir}")
+    async def _new_run(self, runner: NodeStepRunner, params: dict, ctx: HarnessContext, run_dir: Path, mode: str) -> ToolResult:
+        await self._say(ctx, run_dir, f"Run folder: {run_dir}")
         imp, rows = await self.import_cases(runner, params["testdata_dir"], run_dir)
         if not imp.ok:
             return self.failed(imp)
@@ -589,89 +621,237 @@ class PcpvRunTool(_PcpvTool):
         if problem:
             return ToolResult(success=False, error=problem + (f" in {params['testdata_dir']}" if "BaseGame" in problem else ""))
         cases_csv = run_dir / "cases.csv"
-        write_cases_csv(cases_csv, [r for _, rs in groups for r in rs])
-        planned = sum(base_rounds(rs) for _, rs in groups)
+        selected = [r for _, rs in groups for r in rs]
+        write_cases_csv(cases_csv, selected)
         if skipped:
-            await self.say(ctx, f"Skipped (no BaseGame round): {', '.join(skipped)}", "warning")
-        # one batch = one upload followed by playing its base rounds
+            await self._say(ctx, run_dir, f"Skipped (no BaseGame round): {', '.join(skipped)}", "warning")
+        prog = new_progress(run_dir, cases_csv, mode, bool(params.get("online", True)), [c for c, _ in groups], skipped,
+                            base_rounds(selected))
+        await pcpv_progress.save(ctx.execution_id, prog)
+        return await self._play_export_verify(runner, ctx, run_dir, prog, selected, selected, resumed=False)
+
+    # -- continue / resume-run / reverify -------------------------------------------------------
+    async def _resume(self, params: dict, ctx: HarnessContext) -> ToolResult:
+        src = params.get("resume_from") or None
+        saved = await pcpv_progress.load(src) if src else None
+        run_dir = Path(params.get("run_dir") or (saved or {}).get("run_dir") or (RUNS_DIR / str(src) / self.name)).resolve()
+        cases_csv = run_dir / "cases.csv"
+        if not cases_csv.is_file():
+            return ToolResult(success=False, error=f"resume: {run_dir} has no cases.csv - not a PCPV run folder")
+        rows = read_cases_csv(cases_csv)
+        prog = saved if saved and Path(saved.get("run_dir") or run_dir).resolve() == run_dir else None
+        prog = prog or pcpv_progress.progress_from_log(run_dir, rows)
+        if prog is None:
+            return ToolResult(success=False, error=f"resume: no saved progress for this run and no {pcpv_progress.LOG_FILE} in {run_dir}")
+        verify_only = bool(params.get("verify_only"))
+        cfg_path = run_dir / "config.json"
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.is_file() else {}
+        except ValueError:
+            cfg = {}
+        game_url = params.get("game_url") or cfg.get("gameUrl") or ""
+        package_dir = params.get("package_dir") or cfg.get("playcheckPackage") or ""
+        merged = {**params, "game_url": game_url, "package_dir": package_dir}
+        if problem := self.check_game(merged) or self.runtime_problem():
+            return ToolResult(success=False, error=f"resume: {problem}")
+        mode = params.get("upload_mode") or prog.get("upload_mode") or "all_at_once"
+        if mode not in UPLOAD_MODES:
+            return ToolResult(success=False, error=f"upload_mode must be one of {', '.join(UPLOAD_MODES)}")
+        key = secrets.find_testdata_plugin_file(params.get("key_file") or cfg.get("testDataPluginFile"))
+        if not verify_only and not key.ok:
+            return ToolResult(success=False, error=f"key_file: {key.problem}")
+        if verify_only and (not prog.get("session_id") or prog.get("first_txn") is None):
+            return ToolResult(success=False, error="reverify: no PlayCheck session / first transaction is known for this run")
+        left = int(prog.get("rounds_planned") or 0) - int(prog.get("rounds_covered") or 0)
+        if not verify_only and left <= 0:
+            return ToolResult(success=False, error="resume: every round of this run is already covered - use verify_only to export and verify again")
+        if not pcpv_progress.claim(run_dir):
+            return ToolResult(success=False, error=f"resume: the run in {run_dir} is still going")
+        try:
+            # rewrite config.json only when something changed (a standalone-tool run folder keeps its own)
+            overrides = (params.get("game_url"), params.get("package_dir"), params.get("key_file"), params.get("event_shot_delay_ms"))
+            if any(overrides) or not cfg_path.is_file():
+                self.write_config(run_dir, game_url=game_url, package_dir=package_dir, key_file=key.path if key.ok else None,
+                                  event_shot_delay_ms=params.get("event_shot_delay_ms") or cfg.get("eventShotDelayMs") or 3000)
+            base = [r for r in rows if pcpv_progress.is_base(r)]
+            prog.update({"v": pcpv_progress.PROGRESS_VERSION, "tool": self.name, "run_dir": str(run_dir),
+                         "cases_csv": str(cases_csv), "upload_mode": mode, "rounds_planned": len(base),
+                         "online": bool(params.get("online", prog.get("online", True))),
+                         "resumed_from": src, "attempts": int(prog.get("attempts") or 1) + 1, "incomplete": None})
+            for k, d in (("rounds", []), ("extras", []), ("batches", []), ("session_ids", []), ("cases", []), ("skipped", [])):
+                prog.setdefault(k, list(d))
+            prog.setdefault("rounds_played", len(prog["rounds"]))
+            prog.pop("source", None)
+            await pcpv_progress.save(ctx.execution_id, prog)
+            runner = self.runner(ctx, run_dir, cfg_path)
+            with self.cancellable(ctx, runner), keep_awake():
+                if verify_only:
+                    await self._say(ctx, run_dir, "Export and compare again (no rounds are played)")
+                    return await self._export_verify(runner, ctx, run_dir, prog)
+                extras = prog.get("extras") or []
+                await self._say(ctx, run_dir, f"Continuing the run: {prog['rounds_covered']}/{len(base)} round(s) done"
+                                + (f" (plus {len(extras)} extra spin(s): txn {', '.join(map(str, extras))})" if extras else "")
+                                + f"; uploading the remaining {left} round(s) and playing on")
+                return await self._play_export_verify(runner, ctx, run_dir, prog, rows,
+                                                      pcpv_progress.remaining_rows(rows, int(prog["rounds_covered"])), resumed=True)
+        finally:
+            pcpv_progress.release(run_dir)
+
+    # -- shared run body ------------------------------------------------------------------------
+    async def _say(self, ctx: HarnessContext, run_dir: Path, text: str, status: str = "running") -> None:
+        pcpv_progress.append_log(run_dir, [text])
+        await self.say(ctx, text, status)
+
+    async def _play_export_verify(self, runner: NodeStepRunner, ctx: HarnessContext, run_dir: Path, prog: dict,
+                                  rows: list[dict], todo: list[dict], *, resumed: bool) -> ToolResult:
+        """Upload + play ``todo`` (cases.csv rows) batch by batch, then export and verify the whole run. ``prog`` is
+        updated and saved after every played round, so a stop or crash leaves an exact record to resume from."""
+        mode, planned = prog["upload_mode"], int(prog["rounds_planned"])
+        groups = group_cases(todo)
         if mode == "per_case":
             batches = [(cid, [cid], rs) for cid, rs in groups]
-            await self.say(ctx, f"Cases: {len(groups)} case(s), {planned} round(s) - each case uploaded and played on its own")
+            if not resumed:
+                await self._say(ctx, run_dir, f"Cases: {len(groups)} case(s), {planned} round(s) - each case uploaded and played on its own")
         else:
-            batches = [(f"{len(groups)} case(s)", [c for c, _ in groups], [r for _, rs in groups for r in rs])]
-            await self.say(ctx, f"Cases: {len(groups)} case(s), {planned} round(s) - one upload, then all rounds are played")
-            if len(groups) > 1 and any(not r.get("stage", "").lower().startswith("base") for _, rs in groups for r in rs):
-                await self.say(ctx, "Several cases with free spins in one upload: if verify shows a free spin with "
-                                    "another case's seed, rerun those cases with upload_mode=per_case", "warning")
+            batches = [(f"{len(groups)} case(s)", [c for c, _ in groups], todo)]
+            if not resumed:
+                await self._say(ctx, run_dir, f"Cases: {len(groups)} case(s), {planned} round(s) - one upload, then all rounds are played")
+            if len(groups) > 1 and any(not pcpv_progress.is_base(r) for r in todo):
+                await self._say(ctx, run_dir, "Several cases with free spins in one upload: if verify shows a free spin with "
+                                              "another case's seed, rerun those cases with upload_mode=per_case", "warning")
+        cov = pcpv_progress.Coverage([r for r in rows if pcpv_progress.is_base(r)], int(prog.get("rounds_covered") or 0))
+        cov.extras = list(prog.get("extras") or [])
+        attempt = int(prog.get("attempts") or 1)
+        live = {"k": 0, "counted": []}
 
-        state: dict[str, Any] = {"run_dir": str(run_dir), "cases_csv": str(cases_csv), "upload_mode": mode,
-                                 "cases": [c for c, _ in groups], "skipped": skipped, "rounds_planned": planned,
-                                 "rounds_played": 0, "batches": [], "session_ids": [], "first_txn": None, "incomplete": None}
+        async def on_round(r: dict) -> None:
+            # a "resume" round finishes a pending round of an earlier game session; from the 2nd batch on - and in a
+            # resumed run - it is this run's own interrupted round (the tool counts it the same way)
+            counted = r.get("label") != "resume" or live["k"] > 1 or resumed
+            sid, seed = r.get("sessionId"), pcpv_progress.round_seed(r)
+            if sid and str(sid) not in prog["session_ids"]:
+                prog["session_ids"].append(str(sid))
+            prog["rounds"].append({"txn": r.get("txn"), "sessionId": sid, "seed": seed, "win": r.get("win"),
+                                   "label": r.get("label"), "counted": counted})
+            if counted:
+                prog["rounds_played"] = int(prog.get("rounds_played") or 0) + 1
+                if prog.get("first_txn") is None and r.get("txn"):
+                    prog["first_txn"] = int(r["txn"])
+                cov.feed(r.get("txn"), seed)
+                prog["rounds_covered"], prog["extras"] = cov.pos, list(cov.extras)
+                live["counted"].append(r)
+            pcpv_progress.append_log(run_dir, [pcpv_progress.round_log_line(r, int(prog.get("rounds_played") or 0), planned)])
+            await pcpv_progress.save(ctx.execution_id, prog)
+
+        forward = runner.on_event
+
+        async def on_event(evt: dict) -> None:
+            if evt.get("type") == "round" and evt.get("step") == "play":
+                await on_round(evt.get("data") or {})
+            if forward is not None:
+                ret = forward(evt)
+                if hasattr(ret, "__await__"):
+                    await ret
+
+        runner.on_event = on_event
+        prog["phase"] = "play"
         for k, (label, ids, rs) in enumerate(batches, start=1):
             n = base_rounds(rs)
-            batch_csv = cases_csv if mode == "all_at_once" else run_dir / "uploads" / f"case_{k:02d}.csv"
-            if batch_csv != cases_csv:
+            if not n:
+                continue
+            if mode == "all_at_once":
+                batch_csv = run_dir / "cases.csv" if not resumed else run_dir / "cases.remaining.csv"
+            else:
+                batch_csv = run_dir / "uploads" / (f"case_{k:02d}.csv" if not resumed else f"resume{attempt}_case_{k:02d}.csv")
+            if batch_csv.name != "cases.csv":
                 write_cases_csv(batch_csv, rs)
             tag = f"[{k}/{len(batches)}] {label}" if mode == "per_case" else label
-            await self.say(ctx, f"{tag}: uploading testdata ({n} round(s))")
+            await self._say(ctx, run_dir, f"{tag}: uploading testdata ({n} round(s))")
             up = await runner.run("upload", pcpv_runtime.command("upload", batch_csv, ndjson=True), timeout_sec=T_UPLOAD)
             if not up.ok:
                 if up.cancelled:
                     break
-                return self.failed(up, state)
-            await self.say(ctx, f"{tag}: playing {n} round(s) - do not touch the game window")
+                return await self._finish_failed(ctx, prog, self.failed(up, _content(prog)))
+            await self._say(ctx, run_dir, f"{tag}: playing {n} round(s) - do not touch the game window")
+            live["k"], live["counted"] = k + (1 if resumed else 0), []
             pl = await runner.run("play", pcpv_runtime.command("play", n, ndjson=True), timeout_sec=n * ROUND_TIMEOUT_S + 300)
-            # a "resume" round finishes a pending round of an earlier session; from the 2nd batch on it is this
-            # run's own previous round (the tool counts it the same way)
-            counted = [r for r in pl.rounds if r.get("label") != "resume" or k > 1]
-            for r in pl.rounds:
-                sid = r.get("sessionId")
-                if sid and str(sid) not in state["session_ids"]:
-                    state["session_ids"].append(str(sid))
-            if state["first_txn"] is None and counted and counted[0].get("txn"):
-                state["first_txn"] = int(counted[0]["txn"])
-            state["rounds_played"] += len(counted)
-            state["batches"].append({"cases": ids, "rounds": n, "played": len(counted),
-                                     "txns": [r.get("txn") for r in counted]})
+            counted = live["counted"]
+            prog["batches"].append({"cases": ids, "rounds": n, "played": len(counted), "txns": [r.get("txn") for r in counted]})
+            await pcpv_progress.save(ctx.execution_id, prog)
             if pl.cancelled:
                 break
             if len(counted) < n:
                 reason = (pl.error or {}).get("msg") or ("timed out" if pl.timed_out else "the game window was closed")
-                state["incomplete"] = f"{label}: {len(counted)}/{n} round(s) played - {reason}"
-                await self.say(ctx, f"Stopping the play phase: {state['incomplete']}; exporting and verifying what was played", "warning")
+                prog["incomplete"] = f"{label}: {len(counted)}/{n} round(s) played - {reason}"
+                await self._say(ctx, run_dir, f"Stopping the play phase: {prog['incomplete']}; exporting and verifying what was played", "warning")
                 break
 
         if runner.cancel_requested:
-            return ToolResult(success=False, content=state,
-                              error=f"cancelled: stopped by the user after {state['rounds_played']}/{planned} round(s)")
-        if not state["rounds_played"] or not state["session_ids"] or state["first_txn"] is None:
-            return ToolResult(success=False, content=state,
-                              error="no round was played" + (f" ({state['incomplete']})" if state["incomplete"] else ""))
-        session_id = state["session_ids"][-1]
-        if len(state["session_ids"]) > 1:
-            await self.say(ctx, f"Rounds were played in {len(state['session_ids'])} PlayCheck sessions ({', '.join(state['session_ids'])}); "
-                                f"exporting {session_id} - rounds of the others show as not played", "warning")
-        state["session_id"] = session_id
+            prog["phase"] = "stopped"
+            await pcpv_progress.save(ctx.execution_id, prog)
+            pcpv_progress.append_log(run_dir, ["■ Stopped"])
+            return ToolResult(success=False, content=_content(prog),
+                              error=f"cancelled: stopped by the user after {prog['rounds_played']}/{planned} round(s)")
+        if not prog["rounds_played"] or not prog["session_ids"] or prog.get("first_txn") is None:
+            return await self._finish_failed(ctx, prog, ToolResult(
+                success=False, content=_content(prog),
+                error="no round was played" + (f" ({prog['incomplete']})" if prog.get("incomplete") else "")))
+        prog["session_id"] = prog["session_ids"][-1]
+        if len(prog["session_ids"]) > 1:
+            await self._say(ctx, run_dir, f"Rounds were played in {len(prog['session_ids'])} PlayCheck sessions "
+                                          f"({', '.join(prog['session_ids'])}); exporting {prog['session_id']} - rounds of "
+                                          "the others show as not played", "warning")
+        return await self._export_verify(runner, ctx, run_dir, prog)
 
-        await self.say(ctx, f"Exporting the transactions of session {session_id} from PlayCheck (from {state['first_txn']})")
-        ex = await runner.run("export_session", pcpv_runtime.command("export_session", session_id, "--from", state["first_txn"], ndjson=True),
+    async def _export_verify(self, runner: NodeStepRunner, ctx: HarnessContext, run_dir: Path, prog: dict) -> ToolResult:
+        session_id, first_txn = prog["session_id"], prog["first_txn"]
+        prog["phase"] = "export"
+        await pcpv_progress.save(ctx.execution_id, prog)
+        await self._say(ctx, run_dir, f"Exporting the transactions of session {session_id} from PlayCheck (from {first_txn})")
+        ex = await runner.run("export_session", pcpv_runtime.command("export_session", session_id, "--from", first_txn, ndjson=True),
                               timeout_sec=T_EXPORT)
         if not ex.ok or not ex.result:
-            return self.failed(ex, state)
-        state["fixtures_dir"] = ex.result.get("dir")
+            return await self._finish_failed(ctx, prog, self.failed(ex, _content(prog)))
+        prog["fixtures_dir"], prog["phase"] = ex.result.get("dir"), "verify"
+        await pcpv_progress.save(ctx.execution_id, prog)
 
-        await self.say(ctx, "Comparing offline + online, writing the report")
-        ver = await runner.run("verify_session", verify_command(state["fixtures_dir"], cases_csv, state["first_txn"],
-                                                                session_id if params.get("online", True) else None),
+        await self._say(ctx, run_dir, "Comparing offline + online, writing the report")
+        ver = await runner.run("verify_session", verify_command(prog["fixtures_dir"], prog["cases_csv"], first_txn,
+                                                                session_id if prog.get("online", True) else None),
                                timeout_sec=T_VERIFY)
-        res = verify_result(ver, state)
-        if res.success:
-            c = res.content
-            await self.say(ctx, f"Done: {c.get('pass', 0)} round(s) PASS, {c.get('fail', 0)} FAIL"
-                                + (f" (incl. {c['notPlayed']} not played)" if c.get("notPlayed") else "")
-                                + (f" · {c['extra']} extra spin(s)" if c.get("extra") else ""),
-                           "success" if c["verdict"] == "PASS" else "warning")
+        res = verify_result(ver, _content(prog))
+        if not res.success:
+            return await self._finish_failed(ctx, prog, res)
+        c = res.content
+        prog["phase"] = "done"
+        prog["result"] = {k: c.get(k) for k in ("verdict", "pass", "fail", "notPlayed", "extra", "report_url", "review_url")}
+        await pcpv_progress.save(ctx.execution_id, prog)
+        await self._say(ctx, run_dir, f"Done: {c.get('pass', 0)} round(s) PASS, {c.get('fail', 0)} FAIL"
+                                      + (f" (incl. {c['notPlayed']} not played)" if c.get("notPlayed") else "")
+                                      + (f" · {c['extra']} extra spin(s)" if c.get("extra") else ""),
+                        "success" if c["verdict"] == "PASS" else "warning")
         return res
+
+    @staticmethod
+    async def _finish_failed(ctx: HarnessContext, prog: dict, res: ToolResult) -> ToolResult:
+        prog["phase"] = "stopped" if (res.error or "").startswith("cancelled") else "failed"
+        prog["error"] = res.error
+        await pcpv_progress.save(ctx.execution_id, prog)
+        return res
+
+
+def new_progress(run_dir: Path, cases_csv: Path, mode: str, online: bool, cases: list[str], skipped: list[str],
+                 planned: int) -> dict:
+    return {"v": pcpv_progress.PROGRESS_VERSION, "tool": PcpvRunTool.name, "phase": "prepare", "run_dir": str(run_dir),
+            "cases_csv": str(cases_csv), "upload_mode": mode, "online": online, "cases": cases, "skipped": skipped,
+            "rounds_planned": planned, "rounds_covered": 0, "rounds_played": 0, "session_id": None, "session_ids": [],
+            "first_txn": None, "rounds": [], "extras": [], "batches": [], "incomplete": None, "fixtures_dir": None,
+            "result": None, "resumed_from": None, "attempts": 1}
+
+
+def _content(prog: dict) -> dict:
+    """The tool result's content: the progress record without the per-round list (that stays in harness.db)."""
+    return {k: v for k, v in prog.items() if k != "rounds"}
 
 
 PCPV_TOOLS = [PcpvFetchPackageTool(), PcpvPreviewTool(), PcpvUploadTool(), PcpvPlayTool(), PcpvExportTool(),

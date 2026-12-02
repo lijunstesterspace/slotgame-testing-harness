@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from server.infra import cancellation, progress, secrets
+from server.services import pcpv_progress
 from server.tools.base import HarnessContext
 from server.tools.impl import playcheck_portugal_verifier as pv
 
@@ -98,6 +99,22 @@ def test_key_lookup_order(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- fake engine
 
+class MemStore:
+    """Stands in for harness.db's executions.progress_json."""
+
+    def __init__(self):
+        self.rows: dict[str, dict] = {}
+        self.saves = 0
+
+    async def save_progress(self, eid, prog):
+        self.rows[eid] = json.loads(json.dumps(prog))
+        self.saves += 1
+        return True
+
+    async def get_progress(self, eid):
+        return json.loads(json.dumps(self.rows[eid])) if eid in self.rows else None
+
+
 FAKE = {
     "lib.mjs": r"""
 import fs from 'node:fs'; import path from 'node:path';
@@ -118,20 +135,26 @@ fs.writeFileSync(o, '\ufeffcase_id,stage,comment,batch,index,token,random,expect
 ev('result', { data: { cases: ['A', 'B', 'C'], rows: 5, file: o } });
 """,
     "upload.mjs": r"""
-import fs from 'node:fs'; import { out } from './lib.mjs';
+import fs from 'node:fs'; import path from 'node:path'; import { out, data } from './lib.mjs';
 const ev = out('upload'); const csv = fs.readFileSync(process.argv[2], 'utf8');
 const cases = [...new Set(csv.trim().split('\n').slice(1).map((l) => l.split(',')[0]))];
 fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ step: 'upload-cases', cases }) + '\n');
+// like the server: a new upload starts its BaseGame entries from the top (play takes them in order)
+const cols = (l) => [...l.replace(/\r$/, '').matchAll(/("(?:[^"]|"")*"|[^,]*)(,|$)/g)].slice(0, -1).map((m) => m[1]);
+const seeds = csv.trim().split('\n').slice(1).map(cols).filter((c) => c[1] === 'BaseGame').map((c) => `${c[3]}/${c[4]}`);
+fs.writeFileSync(path.join(data(), 'queue.json'), JSON.stringify(seeds)); fs.writeFileSync(path.join(data(), 'queue.pos'), '0');
 ev('result', { data: { cases, rounds: csv.split('\n').filter((l) => l.includes(',BaseGame,')).length } });
 """,
     "play.mjs": r"""
-import { out, count } from './lib.mjs';
+import fs from 'node:fs'; import path from 'node:path'; import { out, count, data } from './lib.mjs';
 const ev = out('play'); const n = +process.argv[2]; const call = count('plays.txt');
+const nextSeed = () => { const q = JSON.parse(fs.readFileSync(path.join(data(), 'queue.json'), 'utf8')); const f = path.join(data(), 'queue.pos');
+  const i = +fs.readFileSync(f, 'utf8'); fs.writeFileSync(f, String(i + 1)); return q[i] ?? '9/9'; };
 if (process.env.FAKE_PLAY_HANG) { ev('round', { data: { label: 'spin1', txn: '1000', sessionId: 'S1' } }); setTimeout(() => {}, 600000); }
 else {
   const short = +(process.env.FAKE_PLAY_SHORT_ON_CALL ?? 0) === call;
   let played = 0;
-  for (let i = 0; i < (short ? n - 1 : n); i++) { const t = 1000 + count('txn.txt'); ev('round', { data: { label: `spin${i + 1}`, txn: String(t), sessionId: 'S1', seeds: [] } }); played++; }
+  for (let i = 0; i < (short ? n - 1 : n); i++) { const t = 1000 + count('txn.txt'); ev('round', { data: { label: `spin${i + 1}`, txn: String(t), sessionId: 'S1', seeds: [nextSeed()], win: 50 } }); played++; }
   if (short) { ev('error', { msg: `spin ${n}: no game response after 3 tries`, code: 1 }); process.exitCode = 1; }
   ev('result', { data: { sessionId: 'S1', played, requested: n } });
 }
@@ -178,9 +201,13 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_LOG", str(tmp_path / "calls.jsonl"))
     monkeypatch.setattr(pv, "RUNS_DIR", runs)
     monkeypatch.setattr(pv, "PCPV_DATA", tmp_path / "pcpvdata")
+    store = MemStore()
+    pcpv_progress.set_store(store)
+    request_finalizer = lambda: pcpv_progress.set_store(None)  # noqa: E731
 
     class F:
         engine, package, key_file, log = eng, pkg, key, tmp_path / "calls.jsonl"
+        progress = store
 
         @staticmethod
         def ctx(eid="e1", tool="pcpv_run"):
@@ -196,7 +223,8 @@ def fake(tmp_path, monkeypatch):
         def params(**kw):
             return {"game_url": GAME_URL, "package_dir": str(pkg), "testdata_dir": str(tmp_path), "key_file": str(key), **kw}
 
-    return F
+    yield F
+    request_finalizer()
 
 
 def _run_tool(tool, params, ctx, events=None):
@@ -362,3 +390,142 @@ def test_select_cases():
     assert pv.select_cases(groups, []) == (groups[:2], ["C"], "")
     assert pv.select_cases(groups, ["B"]) == ([groups[1]], [], "")
     assert pv.select_cases(groups, ["X"])[2].startswith("case_ids not found: X")
+
+
+# ---------------------------------------------------------------- run state + resume (server.services.pcpv_progress)
+
+def _steps(calls):
+    return [c["step"] for c in calls if "argv" in c]
+
+
+@needs_node
+def test_progress_is_saved_after_every_round_and_tool_log_is_written(fake):
+    ctx = fake.ctx()
+    res = _run_tool(pv.PcpvRunTool(), fake.params(), ctx)
+    assert res.success, res.error
+    prog = fake.progress.rows["e1"]
+    assert (prog["phase"], prog["rounds_planned"], prog["rounds_covered"], prog["rounds_played"]) == ("done", 3, 3, 3)
+    assert (prog["session_id"], prog["first_txn"], prog["extras"]) == ("S1", 1001, [])
+    assert [r["seed"] for r in prog["rounds"]] == ["1/1", "1/3", "1/4"]
+    assert prog["result"]["verdict"] == "PASS" and prog["run_dir"] == ctx.work_dir
+    assert fake.progress.saves >= 3 + 3  # once per round, plus prepare / batch / export / verify / done
+    assert "rounds" not in res.content  # the per-round list stays in harness.db
+    # tool.log: the standalone tool's round lines, which progress_from_log reads back the same
+    log = (Path(ctx.work_dir) / "tool.log").read_text(encoding="utf-8")
+    assert "Round 1/3 · txn 1001 · session S1 · seed 1/1 · win 0.5" in log
+    back = pcpv_progress.progress_from_log(ctx.work_dir, pv.read_cases_csv(Path(ctx.work_dir) / "cases.csv"))
+    assert (back["rounds_covered"], back["first_txn"], back["session_id"]) == (3, 1001, "S1")
+
+
+@needs_node
+def test_resume_run_uploads_and_plays_only_the_rounds_not_covered(fake, monkeypatch):
+    monkeypatch.setenv("FAKE_PLAY_SHORT_ON_CALL", "1")  # first run: 2 of 3 rounds
+    first = _run_tool(pv.PcpvRunTool(), fake.params(), fake.ctx("e1"))
+    assert first.success and first.content["incomplete"]
+    p1 = fake.progress.rows["e1"]
+    assert (p1["rounds_covered"], p1["phase"]) == (2, "done")
+    assert pcpv_progress.actions(p1) == {"resume": True, "rounds_left": 1, "reverify": True, "reason": ""}
+    n_before = len(fake.calls())
+    # resume-run: a NEW execution continues e1's run folder; game URL etc. come from its config.json
+    res = _run_tool(pv.PcpvRunTool(), {"resume_from": "e1"}, fake.ctx("e2"))
+    assert res.success, res.error
+    calls = fake.calls()[n_before:]
+    assert _steps(calls) == ["upload", "play", "export_session", "verify_session"]  # no import
+    run_dir = Path(p1["run_dir"])
+    up = next(c for c in calls if c["step"] == "upload")
+    assert up["argv"] == [str(run_dir / "cases.remaining.csv")]
+    assert next(c for c in calls if c["step"] == "upload-cases")["cases"] == ["B"]
+    assert next(c for c in calls if c["step"] == "play")["argv"][0] == "1"
+    assert next(c for c in calls if c["step"] == "export_session")["argv"] == ["S1", "--from", "1001"]  # the run's first txn
+    p2 = fake.progress.rows["e2"]
+    assert (p2["rounds_covered"], p2["rounds_played"], p2["resumed_from"], p2["attempts"], p2["phase"]) == (3, 3, "e1", 2, "done")
+    assert res.content["report_url"].startswith("/api/executions/runs/e1/pcpv_run/")  # same run folder
+    # nothing left: a further resume is refused, reverify is still possible
+    again = _run_tool(pv.PcpvRunTool(), {"resume_from": "e2"}, fake.ctx("e3"))
+    assert not again.success and "already covered" in again.error
+
+
+@needs_node
+def test_resume_falls_back_to_tool_log_without_a_db_record(fake, monkeypatch):
+    monkeypatch.setenv("FAKE_PLAY_SHORT_ON_CALL", "1")
+    _run_tool(pv.PcpvRunTool(), fake.params(), fake.ctx("e1"))
+    run_dir = fake.progress.rows["e1"]["run_dir"]
+    fake.progress.rows.clear()  # e.g. a run folder of the standalone tool, or a lost record
+    events = []
+    res = _run_tool(pv.PcpvRunTool(), {"run_dir": run_dir}, fake.ctx("e9"), events)
+    assert res.success, res.error
+    assert any(e["content"].startswith("Continuing the run: 2/3 round(s) done; uploading the remaining 1 round(s)") for e in events)
+    assert fake.progress.rows["e9"]["rounds_covered"] == 3
+
+
+def test_progress_from_log_reads_both_tool_formats_and_counts_extras(tmp_path):
+    rows = [{"case_id": "A", "stage": "BaseGame", "batch": "1", "index": "1"},
+            {"case_id": "A", "stage": "FreeSpin", "batch": "1", "index": "2"},
+            {"case_id": "B", "stage": "BaseGame", "batch": "1", "index": "3"},
+            {"case_id": "C", "stage": "BaseGame", "batch": "1", "index": "4"}]
+    (tmp_path / "tool.log").write_text("\n".join([
+        "第 1/3 局 · 交易 500 · 种子 1/1 · 赢 0",                       # v1.0-v1.4, no session
+        "Resumed an unfinished round · txn 501 · session 77 · seed 1/2 · win 0",  # not part of the run
+        "Round 2/3 · txn 502 · session 77 · seed 1/1 · win 0",          # server restarted the testdata: extra
+        "Round 3/3 · txn 503 · session 77 · seed 1/3 · win 1.5",
+    ]), encoding="utf-8")
+    p = pcpv_progress.progress_from_log(tmp_path, rows)
+    assert (p["rounds_planned"], p["rounds_covered"], p["rounds_played"]) == (3, 2, 3)
+    assert (p["first_txn"], p["session_id"], p["extras"], p["source"]) == (500, "77", [502], "log")
+    assert [r["case_id"] for r in pcpv_progress.remaining_rows(rows, 2)] == ["C"]
+    assert pcpv_progress.remaining_rows(rows, 1) == rows[2:]
+    assert pcpv_progress.progress_from_log(tmp_path / "nope", rows) is None
+    assert pcpv_progress.round_log_line({"label": "spin1", "txn": "9", "sessionId": "S", "seeds": ["1/1"], "win": 200}, 1, 4) \
+        == "Round 1/4 · txn 9 · session S · seed 1/1 · win 2"
+
+
+@needs_node
+def test_reverify_exports_and_verifies_without_playing(fake):
+    _run_tool(pv.PcpvRunTool(), fake.params(), fake.ctx("e1"))
+    n_before = len(fake.calls())
+    res = _run_tool(pv.PcpvRunTool(), {"resume_from": "e1", "verify_only": True}, fake.ctx("e2"))
+    assert res.success and res.content["verdict"] == "PASS"
+    assert _steps(fake.calls()[n_before:]) == ["export_session", "verify_session"]
+    assert fake.progress.rows["e2"]["phase"] == "done"
+    res = _run_tool(pv.PcpvRunTool(), {"verify_only": True}, fake.ctx("e3"))
+    assert not res.success and "needs resume_from or run_dir" in res.error
+
+
+@needs_node
+def test_stop_then_continue_in_the_same_execution(fake, monkeypatch):
+    monkeypatch.setenv("FAKE_PLAY_HANG", "1")
+    ctx = fake.ctx()
+
+    async def stop_during_play():
+        task = asyncio.create_task(pv.PcpvRunTool().execute(fake.params(), ctx))
+        for _ in range(200):
+            await asyncio.sleep(0.05)
+            if any(c["step"] == "play" for c in fake.calls()):
+                await asyncio.sleep(0.3)
+                break
+        assert cancellation.request_cancel(ctx.execution_id)
+        return await asyncio.wait_for(task, timeout=30)
+
+    res = asyncio.run(stop_during_play())
+    assert not res.success and res.error.startswith("cancelled")
+    prog = fake.progress.rows["e1"]
+    assert (prog["phase"], prog["rounds_played"], prog["session_id"]) == ("stopped", 1, None)
+    assert not pcpv_progress.is_active(prog["run_dir"])  # the run folder is free again
+    monkeypatch.delenv("FAKE_PLAY_HANG")
+    # Continue: the same execution resumes its own run
+    res = _run_tool(pv.PcpvRunTool(), {"resume_from": "e1"}, ctx)
+    assert res.success, res.error
+    assert fake.progress.rows["e1"]["attempts"] == 2
+
+
+@needs_node
+def test_a_run_folder_in_use_cannot_be_resumed(fake, monkeypatch):
+    monkeypatch.setenv("FAKE_PLAY_SHORT_ON_CALL", "1")
+    _run_tool(pv.PcpvRunTool(), fake.params(), fake.ctx("e1"))
+    run_dir = fake.progress.rows["e1"]["run_dir"]
+    assert pcpv_progress.claim(run_dir)
+    try:
+        res = _run_tool(pv.PcpvRunTool(), {"resume_from": "e1"}, fake.ctx("e2"))
+        assert not res.success and "still going" in res.error
+    finally:
+        pcpv_progress.release(run_dir)

@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS executions (
   llm_provider TEXT, llm_model TEXT,
   llm_tokens_in INTEGER DEFAULT 0, llm_tokens_out INTEGER DEFAULT 0,
   started_at INTEGER NOT NULL, finished_at INTEGER,
-  total_ms INTEGER DEFAULT 0, error_message TEXT
+  total_ms INTEGER DEFAULT 0, error_message TEXT,
+  progress_json TEXT, resumed_from TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_executions_user ON executions(user_id, started_at DESC);
 CREATE TABLE IF NOT EXISTS tool_calls (
@@ -42,6 +43,18 @@ CREATE TABLE IF NOT EXISTS llm_audit (
 );
 """
 
+# Columns added after the first release: CREATE TABLE IF NOT EXISTS leaves an existing harness.db as it is, so
+# init_db adds whichever of these the table still lacks (an older DB keeps working, the new columns start NULL).
+# progress_json: a long tool's resumable run state (pcpv_run, see server/services/pcpv_progress.py);
+# resumed_from: the execution whose run a resume-run / reverify execution continues.
+_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
+    "executions": [("progress_json", "TEXT"), ("resumed_from", "TEXT")],
+}
+
+
+_LIST_COLS = ("id, user_id, intent, workflow_stage, status, llm_provider, llm_model, llm_tokens_in, llm_tokens_out, "
+              "started_at, finished_at, total_ms, error_message, resumed_from")
+
 
 class StorageAsync:
     _inst: "StorageAsync | None" = None
@@ -59,17 +72,25 @@ class StorageAsync:
     async def init_db(self) -> None:
         async with aiosqlite.connect(self.db_path) as db:
             await db.executescript(SCHEMA_SQL)
+            for table, cols in _MIGRATIONS.items():
+                cur = await db.execute(f"PRAGMA table_info({table})")
+                have = {r[1] for r in await cur.fetchall()}
+                for name, typ in cols:
+                    if name not in have:
+                        await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
             await db.commit()
 
     # ---- executions ----
     async def new_execution(self, *, user_id: str, intent: str, workflow_stage: int,
-                            llm_provider: str | None, llm_model: str | None, status: str = "PENDING") -> str:
+                            llm_provider: str | None, llm_model: str | None, status: str = "PENDING",
+                            resumed_from: str | None = None) -> str:
         eid = new_id("exe")
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
-                """INSERT INTO executions (id, user_id, intent, workflow_stage, status, llm_provider, llm_model, started_at)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                (eid, user_id, intent, workflow_stage, status, llm_provider, llm_model, int(time.time() * 1000)),
+                """INSERT INTO executions (id, user_id, intent, workflow_stage, status, llm_provider, llm_model, started_at,
+                   resumed_from) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (eid, user_id, intent, workflow_stage, status, llm_provider, llm_model, int(time.time() * 1000),
+                 resumed_from),
             )
             await db.commit()
         return eid
@@ -92,12 +113,34 @@ class StorageAsync:
             row = await cur.fetchone()
             return dict(row) if row else None
 
+    async def save_progress(self, execution_id: str, progress: dict | None) -> bool:
+        """Store a tool's resumable run state on its execution row. False when no such execution exists."""
+        data = None if progress is None else json.dumps(progress, ensure_ascii=False)
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute("UPDATE executions SET progress_json = ? WHERE id = ?", (data, execution_id))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def get_progress(self, execution_id: str) -> dict | None:
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute("SELECT progress_json FROM executions WHERE id = ?", (execution_id,))
+            row = await cur.fetchone()
+        if not row or not row[0]:
+            return None
+        try:
+            val = json.loads(row[0])
+        except ValueError:
+            return None
+        return val if isinstance(val, dict) else None
+
     async def list_executions(self, user_id: str, page: int = 1, size: int = 20) -> list[dict]:
         off = (max(1, page) - 1) * max(1, size)
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = sqlite3.Row
             cur = await db.execute(
-                "SELECT * FROM executions WHERE user_id = ? ORDER BY started_at DESC LIMIT ? OFFSET ?",
+                # progress_json can hold hundreds of rounds: the list only says whether a row has one
+                f"SELECT {_LIST_COLS}, progress_json IS NOT NULL AS has_progress FROM executions "
+                "WHERE user_id = ? ORDER BY started_at DESC LIMIT ? OFFSET ?",
                 (user_id, int(size), int(off)),
             )
             return [dict(r) for r in await cur.fetchall()]

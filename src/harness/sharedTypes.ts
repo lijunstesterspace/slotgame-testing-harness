@@ -97,6 +97,50 @@ export interface ExecutionRow {
   finished_at?: number | null;
   total_ms: number;
   error_message?: string | null;
+  /** the execution whose run a PCPV resume-run / reverify execution continues */
+  resumed_from?: string | null;
+  /** /executions/mine only: 1 when the row has saved run state (executions.progress_json) */
+  has_progress?: number;
+}
+
+/** pcpv_run's saved run state (server/services/pcpv_progress.py), without the per-round list. */
+export interface PcpvProgress {
+  v: number;
+  tool: "pcpv_run";
+  phase: "prepare" | "play" | "stopped" | "export" | "verify" | "done" | "failed";
+  source?: "db" | "log";
+  run_dir: string;
+  upload_mode?: "all_at_once" | "per_case";
+  rounds_planned: number;
+  rounds_covered: number;
+  rounds_played: number;
+  rounds_recorded: number;
+  session_id?: string | null;
+  session_ids?: string[];
+  first_txn?: number | null;
+  extras?: number[];
+  incomplete?: string | null;
+  resumed_from?: string | null;
+  attempts?: number;
+  error?: string | null;
+  result?: { verdict?: string; pass?: number; fail?: number; notPlayed?: number; extra?: number; report_url?: string | null } | null;
+  updated_at?: number;
+}
+
+export interface PcpvProgressResponse {
+  execution_id: string;
+  running: boolean;
+  progress: PcpvProgress | null;
+  actions: { continue: boolean; resume_run: boolean; reverify: boolean; rounds_left: number; reason: string };
+}
+
+/** Optional overrides for continue / resume-run / reverify; default: the run folder's config.json. */
+export interface PcpvResumeOverrides {
+  game_url?: string;
+  package_dir?: string;
+  key_file?: string;
+  upload_mode?: "all_at_once" | "per_case";
+  online?: boolean;
 }
 
 export interface ToolCallRow {

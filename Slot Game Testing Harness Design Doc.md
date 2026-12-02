@@ -2,7 +2,7 @@
 
 > **Language**: English only. The earlier Chinese version of this document was removed on 2026-10-08 (company repositories must be in English); this English text is now the single authoritative version.
 
-> **Synced with code at**: `4b02a9a` (2026-11-16, release 1.2.2). Every feature commit should update this document in the same PR; doc-only catch-up revisions go on the `docs/design-doc-sync` branch (see `CLAUDE.md`).
+> **Synced with code at**: `fcb192b` (2026-12-02, branch `feat/pcpv-resume-state`, app version 1.3.0 unreleased). Every feature commit should update this document in the same PR; doc-only catch-up revisions go on the `docs/design-doc-sync` branch (see `CLAUDE.md`).
 
 > **Revision note (2026-12-02, PCPV run state & resume — still app version 1.3.0, unreleased)**
 >
